@@ -1,6 +1,5 @@
 name: Codex PR Review (Reusable)
 # Called by service repos via workflow_call. Never triggered directly.
-# Auth pattern: product-org-len/atlas-pp-sxs-tool-app (Vincent's implementation)
 # Output pattern: GitHub Copilot (PR review with inline diff comments + verdict)
 # See examples/ for ready-to-use caller workflows.
 #
