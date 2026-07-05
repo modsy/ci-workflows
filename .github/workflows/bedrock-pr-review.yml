@@ -257,7 +257,7 @@ jobs:
         if: steps.gate.outputs.proceed == 'true'
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository }}
+          repository: modsy/ci-workflows
           ref: ${{ github.job_workflow_sha || 'main' }}
           path: .ci-shared
           persist-credentials: false
