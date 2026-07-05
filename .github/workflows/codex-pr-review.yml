@@ -494,27 +494,23 @@ jobs:
           export CODEX_HOME="$RUNNER_TEMP/codex-home"
           mkdir -p "$CODEX_HOME"
 
-          # Prefer CODEX_ACCESS_TOKEN: a static credential (agent-identity JWT,
-          # at- PAT, or sk- API key) with no rotating refresh token, so
-          # concurrent CI runs cannot race it. CODEX_AUTH_JSON is a fallback
-          # only; its single-use refresh token breaks under concurrency
-          # ("refresh token already used" / 401). Prefer the static token.
-          # auth.json must be written to CODEX_HOME, not $HOME/.codex.
+          # Prefer CODEX_ACCESS_TOKEN, a static credential with no rotating
+          # refresh token so concurrent CI runs cannot race it. Codex reads
+          # CODEX_ACCESS_TOKEN directly from the environment (agent-identity JWT,
+          # at- PAT, or opaque token) -- do NOT hand-write an auth.json for those;
+          # the current Codex CLI rejects a partial auth.json. Only an sk- API
+          # key is passed via OPENAI_API_KEY. CODEX_AUTH_JSON is a last-resort
+          # fallback; its single-use refresh token breaks under concurrency.
           if [ -n "${CODEX_ACCESS_TOKEN:-}" ]; then
             case "$CODEX_ACCESS_TOKEN" in
-              at-*)  echo "Auth: personal access token (at-)" ;;
-              sk-*)  echo "Auth: OpenAI API key (sk-) → OPENAI_API_KEY"
+              sk-*)  echo "Auth: OpenAI API key (sk-) -> OPENAI_API_KEY"
                      export OPENAI_API_KEY="$CODEX_ACCESS_TOKEN"
                      unset CODEX_ACCESS_TOKEN ;;
-              *.*.*)
-                     echo "Auth: OAuth JWT → CODEX_HOME/auth.json"
-                     printf '{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"%s","id_token":null,"refresh_token":null,"account_id":null},"last_refresh":null}' \
-                       "$CODEX_ACCESS_TOKEN" > "$CODEX_HOME/auth.json"
-                     unset CODEX_ACCESS_TOKEN ;;
-              *)     echo "Auth: other/opaque token — passing as CODEX_ACCESS_TOKEN" ;;
+              at-*)  echo "Auth: personal access token (at-) via CODEX_ACCESS_TOKEN env" ;;
+              *)     echo "Auth: token via CODEX_ACCESS_TOKEN env" ;;
             esac
           else
-            echo "Auth: writing full auth.json to CODEX_HOME (CODEX_AUTH_JSON fallback)"
+            echo "Auth: CODEX_AUTH_JSON fallback -> CODEX_HOME/auth.json"
             printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
             unset CODEX_ACCESS_TOKEN CODEX_AUTH_JSON
           fi
