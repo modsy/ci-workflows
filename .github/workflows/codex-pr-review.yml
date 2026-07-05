@@ -468,6 +468,11 @@ jobs:
       - name: Run Codex PR review
         id: codex
         if: steps.gate.outputs.proceed == 'true'
+        # Fail-soft: this reviewer is advisory and never blocks merge, so a Codex
+        # auth/rate/exec failure must not turn the check red. On failure the run
+        # simply posts no review; the check stays green. Fix the credential when
+        # convenient; nothing here needs babysitting.
+        continue-on-error: true
         shell: bash
         env:
           CODEX_ACCESS_TOKEN: ${{ secrets.CODEX_ACCESS_TOKEN }}
@@ -871,7 +876,7 @@ jobs:
             elif [ "$CODEX_OUTCOME" = "success" ] && [ -n "${REVIEW_URL:-}" ]; then
               echo "Review posted: $REVIEW_URL"
             elif [ "$CODEX_OUTCOME" = "failure" ]; then
-              echo ":x: Codex did not produce a review. Check the step logs above."
+              echo ":information_source: Codex review skipped this run (advisory, non-blocking). Likely a Codex auth/rate issue; the credential can be refreshed when convenient. This did not fail the check."
             else
               echo ":warning: Review step outcome: $CODEX_OUTCOME"
             fi
