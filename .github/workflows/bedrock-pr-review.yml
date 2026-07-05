@@ -1,0 +1,453 @@
+name: Bedrock PR Review (Reusable)
+# Called by service repos via workflow_call. Never triggered directly.
+# AI PR review powered by AWS Bedrock (boto3 converse), authenticated with
+# GitHub OIDC into an AWS role, no long-lived API token to babysit, no OpenAI
+# billing. Advisory only: always posts a non-blocking COMMENT and fail-softs, so
+# an auth/model error never turns the check red.
+#
+# Model independence: defaults to a NON-Claude Bedrock model (Amazon Nova) so
+# the reviewer is a different model than the Claude Code that authors the change.
+# Override model_id to use any Bedrock model your role/account has access to.
+#
+# See examples/ for a ready-to-use caller.
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: >
+          Pull request number to review. Auto-resolved from the triggering
+          event. Required when called via workflow_dispatch.
+        required: false
+        type: number
+
+      aws_role_arn:
+        description: >
+          IAM role ARN to assume via GitHub OIDC. Must allow bedrock:InvokeModel
+          / bedrock:Converse on model_id. Provided by the caller (each repo/org
+          passes its own role).
+        required: true
+        type: string
+
+      aws_region:
+        description: "AWS region for Bedrock. Defaults to us-east-1."
+        required: false
+        type: string
+        default: "us-east-1"
+
+      model_id:
+        description: >
+          Bedrock model id (or cross-region inference profile). Defaults to a
+          non-Claude model for reviewer independence. Examples:
+          us.amazon.nova-pro-v1:0, us.meta.llama3-3-70b-instruct-v1:0,
+          us.anthropic.claude-sonnet-4-6-v1:0.
+        required: false
+        type: string
+        default: "us.amazon.nova-pro-v1:0"
+
+      max_tokens:
+        description: "Maximum tokens in the model response."
+        required: false
+        type: number
+        default: 4096
+
+      inline_min_severity:
+        description: >
+          Minimum severity that opens an inline thread (blocking | suggestion |
+          nitpick). Findings below the floor go under "Minor notes" in the body.
+          Default keeps nitpicks out of threads.
+        required: false
+        type: string
+        default: "suggestion"
+
+      max_inline_comments:
+        description: "Cap on inline threads per run; overflow goes in the body."
+        required: false
+        type: number
+        default: 10
+
+      debounce_seconds:
+        description: >
+          Pause at job start, then re-resolve the PR head; if a newer commit
+          landed, exit so a burst of pushes collapses to one review. 0 disables.
+        required: false
+        type: number
+        default: 30
+
+    outputs:
+      review_url:
+        description: "URL of the posted PR review."
+        value: ${{ jobs.bedrock-review.outputs.review_url }}
+
+jobs:
+  bedrock-review:
+    name: Review PR with Bedrock
+    runs-on: ubuntu-latest
+
+    concurrency:
+      group: bedrock-pr-review-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
+      cancel-in-progress: true
+
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+
+    outputs:
+      review_url: ${{ steps.post_review.outputs.review_url }}
+
+    steps:
+      # ---------------------------------------------------------------
+      # 1. Resolve PR number.
+      # ---------------------------------------------------------------
+      - name: Resolve PR number
+        id: pr
+        shell: bash
+        env:
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          pr_number="${EVENT_PR_NUMBER:-${INPUT_PR_NUMBER:-}}"
+          if [ -z "$pr_number" ]; then echo "Unable to resolve a PR number." >&2; exit 1; fi
+          if ! [[ "$pr_number" =~ ^[0-9]+$ ]]; then echo "PR '$pr_number' not numeric." >&2; exit 1; fi
+          echo "number=$pr_number" >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------
+      # 2. Check out the PR merge commit.
+      # ---------------------------------------------------------------
+      - name: Check out PR merge commit
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ steps.pr.outputs.number }}/merge
+          fetch-depth: 0
+          persist-credentials: false
+
+      # ---------------------------------------------------------------
+      # 3. Fetch PR metadata + diff + idempotency + pause state.
+      # ---------------------------------------------------------------
+      - name: Fetch PR metadata and diff
+        id: context
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          pr_json="$RUNNER_TEMP/pr.json"
+          gh pr view "$PR_NUMBER" \
+            --json number,title,body,url,baseRefName,baseRefOid,headRefName,headRefOid,isDraft,author,labels \
+            > "$pr_json"
+
+          base_ref="$(jq -r '.baseRefName' "$pr_json")"
+          reviewed_sha="$(git rev-parse --short=7 'HEAD^2' 2>/dev/null || jq -r '.headRefOid[0:7]' "$pr_json")"
+          head_sha="$(git rev-parse 'HEAD^2' 2>/dev/null || jq -r '.headRefOid' "$pr_json")"
+          is_draft="$(jq -r '.isDraft' "$pr_json")"
+          paused="$(jq -r '[.labels[].name] | index("codex:pause") | if . == null then "false" else "true" end' "$pr_json")"
+
+          {
+            echo "# Pull request context"
+            echo
+            jq -r '"- Number: #\(.number)\n- Title: \(.title)\n- Author: \(.author.login)\n- Base: \(.baseRefName)\n- Draft: \(.isDraft)"' "$pr_json"
+            echo
+            echo "## Body"
+            jq -r '.body // ""' "$pr_json"
+          } > "$RUNNER_TEMP/pr-context.md"
+
+          # Diff (cap 100 KB to stay within token limits). Bedrock converse is
+          # not an agent, so the diff is embedded in the prompt.
+          diff_file="$RUNNER_TEMP/pr.diff"
+          git diff HEAD^1...HEAD > "$diff_file" || true
+          if [ "$(wc -c < "$diff_file")" -gt 100000 ]; then
+            head -c 100000 "$diff_file" > "$diff_file.cap"
+            echo ">> [diff truncated at 100 KB]" >> "$diff_file.cap"
+            mv "$diff_file.cap" "$diff_file"
+          fi
+
+          # Idempotency: skip if this exact HEAD already has a bot review.
+          already_reviewed="false"; last_reviewed_sha=""
+          bot_reviews="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" --paginate \
+            --jq '[.[] | select((.user.type=="Bot" or (.user.login|ascii_downcase|test("bot|github-actions"))) and (.body // ""|contains("<!-- bedrock-reviewer -->"))) | .body]' 2>/dev/null | jq -s 'add // []' || echo "[]")"
+          last_reviewed_sha="$(printf '%s' "$bot_reviews" | jq -r 'reverse | .[] | match("review of `(?P<s>[a-f0-9]{7,40})`") | .captures[] | select(.name=="s") | .string' | head -1 || true)"
+          if [ -n "$last_reviewed_sha" ]; then
+            full_last="$(git rev-parse "${last_reviewed_sha}" 2>/dev/null || true)"
+            if [ -z "$full_last" ]; then last_reviewed_sha="";
+            elif [ "$full_last" = "$head_sha" ]; then already_reviewed="true"; fi
+          fi
+
+          echo "base_ref=$base_ref"                 >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha"                 >> "$GITHUB_OUTPUT"
+          echo "reviewed_sha=$reviewed_sha"         >> "$GITHUB_OUTPUT"
+          echo "is_draft=$is_draft"                 >> "$GITHUB_OUTPUT"
+          echo "paused=$paused"                     >> "$GITHUB_OUTPUT"
+          echo "already_reviewed=$already_reviewed" >> "$GITHUB_OUTPUT"
+          echo "last_reviewed_sha=$last_reviewed_sha" >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------
+      # 3b. Debounce rapid pushes.
+      # ---------------------------------------------------------------
+      - name: Debounce rapid pushes
+        id: debounce
+        if: >-
+          steps.context.outputs.already_reviewed != 'true' &&
+          steps.context.outputs.is_draft != 'true' &&
+          steps.context.outputs.paused != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          TRIGGER_SHA: ${{ steps.context.outputs.head_sha }}
+          DEBOUNCE_SECONDS: ${{ inputs.debounce_seconds }}
+        run: |
+          set -euo pipefail
+          superseded="false"; secs="${DEBOUNCE_SECONDS:-30}"
+          if [ "${secs}" -gt 0 ] 2>/dev/null; then
+            sleep "${secs}"
+            current="$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid' 2>/dev/null || true)"
+            if [ -n "$current" ] && [ "$current" != "$TRIGGER_SHA" ]; then superseded="true"; fi
+          fi
+          echo "superseded=${superseded}" >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------
+      # 3c. Single review gate.
+      # ---------------------------------------------------------------
+      - name: Compute review gate
+        id: gate
+        shell: bash
+        env:
+          ALREADY_REVIEWED: ${{ steps.context.outputs.already_reviewed }}
+          IS_DRAFT: ${{ steps.context.outputs.is_draft }}
+          PAUSED: ${{ steps.context.outputs.paused }}
+          SUPERSEDED: ${{ steps.debounce.outputs.superseded }}
+        run: |
+          set -euo pipefail
+          proceed="true"; reason=""
+          if [ "${ALREADY_REVIEWED}" = "true" ]; then proceed="false"; reason="HEAD already reviewed"; fi
+          if [ "${IS_DRAFT}" = "true" ]; then proceed="false"; reason="PR is a draft"; fi
+          if [ "${PAUSED}" = "true" ]; then proceed="false"; reason="codex:pause label present"; fi
+          if [ "${SUPERSEDED}" = "true" ]; then proceed="false"; reason="superseded by a newer push"; fi
+          echo "proceed=${proceed}" >> "$GITHUB_OUTPUT"
+          echo "reason=${reason}"   >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------
+      # 3d. Classify docs/test-only increment (summary-only, no threads).
+      # ---------------------------------------------------------------
+      - name: Classify increment
+        id: classify
+        if: steps.gate.outputs.proceed == 'true'
+        shell: bash
+        env:
+          LAST_REVIEWED_SHA: ${{ steps.context.outputs.last_reviewed_sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "${LAST_REVIEWED_SHA:-}" ]; then range="${LAST_REVIEWED_SHA}...HEAD^2"; else range="HEAD^1...HEAD^2"; fi
+          files="$(git diff --name-only "${range}" 2>/dev/null || true)"
+          summary_only="false"
+          if [ -n "$files" ]; then
+            non_testdoc="$(printf '%s\n' "$files" | grep -vE '(^|/)(tests?|__tests__|specs?)/|(\.(test|spec)\.[jt]sx?)$|(^|/)test_[^/]*\.py$|(_test\.(py|go))$|(\.(md|mdx|rst|txt))$|(^|/)docs?/' || true)"
+            [ -z "$non_testdoc" ] && summary_only="true"
+          fi
+          echo "summary_only=${summary_only}" >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------
+      # 4. Check out the trusted shared prompt from this repo.
+      # ---------------------------------------------------------------
+      - name: Check out shared review prompt
+        if: steps.gate.outputs.proceed == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: modsy/ci-workflows
+          ref: ${{ github.job_workflow_sha || 'main' }}
+          path: .ci-shared
+          persist-credentials: false
+
+      # ---------------------------------------------------------------
+      # 5. AWS auth via GitHub OIDC (no static keys).
+      # ---------------------------------------------------------------
+      - name: Configure AWS credentials (OIDC)
+        if: steps.gate.outputs.proceed == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Set up Python
+        if: steps.gate.outputs.proceed == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install boto3
+        if: steps.gate.outputs.proceed == 'true'
+        run: pip install --quiet boto3
+
+      # ---------------------------------------------------------------
+      # 6. Call Bedrock. Fail-soft: a model/auth error never fails the check.
+      # ---------------------------------------------------------------
+      - name: Run Bedrock review
+        id: bedrock
+        if: steps.gate.outputs.proceed == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          AWS_REGION: ${{ inputs.aws_region }}
+          MODEL_ID: ${{ inputs.model_id }}
+          MAX_TOKENS: ${{ inputs.max_tokens }}
+          REVIEWED_SHA: ${{ steps.context.outputs.reviewed_sha }}
+          BASE_REF: ${{ steps.context.outputs.base_ref }}
+          LAST_REVIEWED_SHA: ${{ steps.context.outputs.last_reviewed_sha }}
+        run: |
+          set -euo pipefail
+          prompt_file="$RUNNER_TEMP/prompt.txt"
+          review_file="$RUNNER_TEMP/review.md"
+          shared_prompt="$GITHUB_WORKSPACE/.ci-shared/.github/codex/prompts/codex-pr-review.md"
+          [ -f "$shared_prompt" ] || { echo "::error::shared prompt missing"; exit 1; }
+
+          {
+            cat "$shared_prompt"
+            echo; echo "---"; echo "## Runtime context"; echo
+            echo "- Reviewed SHA: ${REVIEWED_SHA}"
+            echo "- Base branch: ${BASE_REF}"
+            echo
+            echo "You cannot run git or open files. Review ONLY the unified diff below."
+            if [ -n "${LAST_REVIEWED_SHA:-}" ]; then
+              echo "A prior review exists for ${LAST_REVIEWED_SHA}; focus on what changed since, do not re-raise prior points."
+            fi
+            echo; echo "## Diff"; echo '```diff'; cat "$RUNNER_TEMP/pr.diff"; echo '```'
+          } > "$prompt_file"
+
+          python3 - "$prompt_file" "$review_file" <<'PY'
+          import os, sys, json, boto3
+          prompt = open(sys.argv[1]).read()
+          client = boto3.client("bedrock-runtime", region_name=os.environ["AWS_REGION"])
+          resp = client.converse(
+              modelId=os.environ["MODEL_ID"],
+              messages=[{"role": "user", "content": [{"text": prompt}]}],
+              inferenceConfig={"maxTokens": int(os.environ["MAX_TOKENS"]), "temperature": 0},
+          )
+          text = "".join(b.get("text", "") for b in resp["output"]["message"]["content"])
+          if not text.strip():
+              print("Bedrock returned empty output", file=sys.stderr); sys.exit(1)
+          open(sys.argv[2], "w").write(text)
+          PY
+
+          [ -s "$review_file" ] || { echo "no review written" >&2; exit 1; }
+          json_file="$RUNNER_TEMP/review.json"
+          if grep -q 'BEGIN_REVIEW_JSON' "$review_file"; then
+            sed -n '/BEGIN_REVIEW_JSON/{n;/END_REVIEW_JSON/!{:loop;p;n;/END_REVIEW_JSON/!b loop}}' "$review_file" > "$json_file"
+          else
+            sed 's/^```json//;s/^```//' "$review_file" | grep -v '^[[:space:]]*$' > "$json_file" || true
+          fi
+          if jq -e . "$json_file" >/dev/null 2>&1; then echo "JSON" > "$RUNNER_TEMP/review-mode.txt";
+          else echo "FALLBACK" > "$RUNNER_TEMP/review-mode.txt"; cp "$review_file" "$RUNNER_TEMP/review-fallback.md"; fi
+
+      # ---------------------------------------------------------------
+      # 7. Post the review (advisory COMMENT; severity floor, cap, dedup).
+      # ---------------------------------------------------------------
+      - name: Post Bedrock review
+        id: post_review
+        if: always() && steps.gate.outputs.proceed == 'true' && steps.bedrock.outcome == 'success'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.context.outputs.head_sha }}
+          REVIEWED_SHA: ${{ steps.context.outputs.reviewed_sha }}
+          RUNNER_TEMP_PATH: ${{ runner.temp }}
+          INLINE_MIN_SEVERITY: ${{ inputs.inline_min_severity }}
+          MAX_INLINE_COMMENTS: ${{ inputs.max_inline_comments }}
+          SUMMARY_ONLY: ${{ steps.classify.outputs.summary_only }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const fs = require("fs"), path = require("path");
+            const tmp = process.env.RUNNER_TEMP_PATH;
+            const pull_number = Number(process.env.PR_NUMBER);
+            const commit_id = process.env.HEAD_SHA;
+            const sha = (process.env.REVIEWED_SHA || "").trim();
+            const { owner, repo } = context.repo;
+            const marker = "<!-- bedrock-reviewer -->";
+            const mode = fs.readFileSync(path.join(tmp, "review-mode.txt"), "utf8").trim();
+
+            if (mode !== "JSON") {
+              let body = fs.readFileSync(path.join(tmp, "review-fallback.md"), "utf8").trim();
+              body = `${marker}\n_Bedrock review of \`${sha}\`_\n\n${body}`;
+              const c = await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
+              core.setOutput("review_url", c.data.html_url); return;
+            }
+
+            const review = JSON.parse(fs.readFileSync(path.join(tmp, "review.json"), "utf8"));
+            const rawComments = Array.isArray(review.comments) ? review.comments : [];
+
+            let botLocs = new Set();
+            try {
+              const existing = await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number, per_page: 100 });
+              for (const c of existing) {
+                if (c.user.type === "Bot" || c.user.login === "github-actions[bot]") {
+                  const line = c.original_line ?? c.line;
+                  if (c.path && line) botLocs.add(`${c.path}:${line}`);
+                }
+              }
+            } catch (e) { core.warning(`existing comments: ${e.message}`); }
+
+            const { data: prFiles } = await github.rest.pulls.listFiles({ owner, repo, pull_number });
+            const commentable = {};
+            for (const f of prFiles) {
+              commentable[f.filename] = new Set();
+              if (!f.patch) continue;
+              let n = 0;
+              for (const l of f.patch.split("\n")) {
+                if (l.startsWith("@@")) { const m = l.match(/@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/); if (m) n = parseInt(m[1],10)-1; }
+                else if (l.startsWith("-")) {} else { n++; commentable[f.filename].add(n); }
+              }
+            }
+
+            const SEV = { blocking: 3, suggestion: 2, nitpick: 1 };
+            const floor = SEV[String(process.env.INLINE_MIN_SEVERITY||"suggestion").toLowerCase()] ?? SEV.suggestion;
+            const pm = parseInt(process.env.MAX_INLINE_COMMENTS, 10);
+            const maxInline = Number.isInteger(pm) && pm >= 0 ? pm : 10;
+            const summaryOnly = process.env.SUMMARY_ONLY === "true";
+
+            const cand = [], minor = [], nonDiff = []; let dropped = 0;
+            for (const c of rawComments) {
+              if (!c.path || !c.line || !c.body) continue;
+              if (botLocs.has(`${c.path}:${c.line}`)) { dropped++; continue; }
+              const sev = String(c.severity||"suggestion").toLowerCase();
+              const rank = SEV[sev] ?? SEV.suggestion;
+              if (summaryOnly || rank < floor) { minor.push(`**\`${c.path}:${c.line}\`** (${sev}): ${c.body}`); continue; }
+              if (commentable[c.path]?.has(c.line)) cand.push({ path: c.path, line: c.line, side: "RIGHT", body: c.body, rank });
+              else nonDiff.push(`**\`${c.path}:${c.line}\`**: ${c.body}`);
+            }
+            cand.sort((a,b) => b.rank-a.rank || a.path.localeCompare(b.path) || a.line-b.line);
+            const inline = cand.slice(0, maxInline).map(({path,line,side,body}) => ({path,line,side,body}));
+            const overflow = cand.slice(maxInline).map(c => `**\`${c.path}:${c.line}\`**: ${c.body}`);
+
+            let body = `${marker}`;
+            if (sha) body += `\n_Bedrock review of \`${sha}\`_`;
+            body += `\n\n_(advisory; never blocks merge)_\n\n${(review.summary||"").trim()}`;
+            const sec = (t, a) => a.length ? `\n\n---\n\n**${t}:**\n` + a.map(x => `- ${x}`).join("\n") : "";
+            body += sec("Minor notes", minor) + sec("Findings on non-diff lines", nonDiff) + sec(`Additional findings (over the inline limit of ${maxInline})`, overflow);
+            if (body.length > 65000) body = body.slice(0, 64950) + "\n\n_[truncated]_";
+
+            const { data: posted } = await github.rest.pulls.createReview({ owner, repo, pull_number, commit_id, event: "COMMENT", body, comments: inline });
+            core.setOutput("review_url", posted.html_url);
+
+      # ---------------------------------------------------------------
+      # 8. Job summary.
+      # ---------------------------------------------------------------
+      - name: Write run summary
+        if: always()
+        shell: bash
+        env:
+          REVIEW_URL: ${{ steps.post_review.outputs.review_url }}
+          BEDROCK_OUTCOME: ${{ steps.bedrock.outcome }}
+          PROCEED: ${{ steps.gate.outputs.proceed }}
+          SKIP_REASON: ${{ steps.gate.outputs.reason }}
+        run: |
+          {
+            echo "## Bedrock PR Review"
+            echo
+            if [ "${PROCEED:-true}" != "true" ]; then echo "Skipped: ${SKIP_REASON:-not eligible}.";
+            elif [ "$BEDROCK_OUTCOME" = "success" ] && [ -n "${REVIEW_URL:-}" ]; then echo "Review posted: $REVIEW_URL";
+            else echo ":information_source: Review skipped this run (advisory, non-blocking). Check the Bedrock step logs."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
