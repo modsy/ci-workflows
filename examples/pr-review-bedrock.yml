@@ -1,0 +1,29 @@
+# .github/workflows/pr-review.yml
+#
+# Bedrock PR review (modsy standard). Authenticates to AWS via GitHub OIDC,
+# no API token to manage. Advisory, non-blocking. Uses a non-Claude model
+# (Amazon Nova) by default for reviewer independence.
+#
+# Copy to .github/workflows/pr-review.yml in your repo and set aws_role_arn to
+# a role that allows bedrock:Converse (trusted for your repo via OIDC).
+
+name: PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    uses: modsy/ci-workflows/.github/workflows/bedrock-pr-review.yml@main
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+      aws_role_arn: arn:aws:iam::052457202381:role/github-bedrock-pr-review
+      # model_id: us.amazon.nova-pro-v1:0   # override if needed
