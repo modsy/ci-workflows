@@ -37,12 +37,14 @@ improvements:
 
 ### 1. Add the auth secret
 
-Add **`CODEX_AUTH_JSON`** at the **org** level (one-time, shared by all repos) under
-*Settings → Secrets and variables → Actions*. Its value is the full contents of
-`~/.codex/auth.json` from a machine where you've run `codex auth`.
+Add **`CODEX_ACCESS_TOKEN`** at the **org** level (one-time, shared by all repos) under
+*Settings → Secrets and variables → Actions*. Use a static credential: an OpenAI API
+key (`sk-*`), an agent-identity JWT, or a personal access token (`at-*`).
 
-> For Lennar ChatGPT Business/Enterprise accounts, use `CODEX_AUTH_JSON` (not
-> `CODEX_ACCESS_TOKEN`): its refresh token lets Codex authenticate through `chatgpt.com`.
+> Prefer `CODEX_ACCESS_TOKEN` for CI. It has no rotating refresh token, so concurrent
+> PR reviews across repos cannot race it. `CODEX_AUTH_JSON` (a full `~/.codex/auth.json`)
+> is a fallback only: its single-use refresh token breaks under concurrent CI runs with
+> "refresh token already used" / 401.
 
 ### 2. Add the caller workflow
 
@@ -136,8 +138,8 @@ Provide **one** (org-level recommended):
 
 | Secret | When to use |
 |---|---|
-| `CODEX_AUTH_JSON` | **Preferred.** Full `~/.codex/auth.json`; includes the refresh token so Codex routes through `chatgpt.com`. |
-| `CODEX_ACCESS_TOKEN` | A personal access token (`at-*`), OpenAI API key (`sk-*`), or ChatGPT OAuth JWT. |
+| `CODEX_ACCESS_TOKEN` | **Preferred.** A static credential: OpenAI API key (`sk-*`), agent-identity JWT, or personal access token (`at-*`). No rotating refresh token, so concurrent CI runs cannot race it. |
+| `CODEX_AUTH_JSON` | **Fallback only.** Full `~/.codex/auth.json`; its single-use refresh token breaks under concurrent CI runs ("refresh token already used" / 401). |
 
 ## Outputs
 
@@ -187,8 +189,9 @@ uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@<sha>
 |---|---|
 | Review never appears | Confirm `CODEX_AUTH_JSON` (or `CODEX_ACCESS_TOKEN`) is set and visible to the repo. The `codex-review` job's auth step fails fast without it. |
 | `Either CODEX_ACCESS_TOKEN or CODEX_AUTH_JSON secret is required` | No auth secret reached the workflow. Add it at the org or repo level. |
-| `401 from api.openai.com/v1/responses` | Token routed to the OpenAI API but lacks `api.responses.write`. Use `CODEX_AUTH_JSON` so Codex routes through `chatgpt.com`. |
-| `invalid agent identity JWT format` | `CODEX_ACCESS_TOKEN` isn't a valid JWT/PAT. Use `CODEX_AUTH_JSON`. |
+| `refresh token already used` / intermittent `401` | You are on the `CODEX_AUTH_JSON` fallback; its single-use refresh token is being raced by concurrent CI runs. Switch to a static `CODEX_ACCESS_TOKEN`. |
+| `401 from api.openai.com/v1/responses` | An `sk-*` key lacks `api.responses.write`, or is out of credits. Use an agent-identity JWT / `at-*` token as `CODEX_ACCESS_TOKEN`. |
+| `invalid agent identity JWT format` | `CODEX_ACCESS_TOKEN` isn't a valid JWT/PAT. Re-mint the token. |
 | Review is shallow / misses conventions | Add an `AGENTS.md` or `CLAUDE.md` to your repo; the prompt reads them for project rules. |
 | Dependencies not installed | Auto-detect is best-effort. For a nested monorepo package, set `pre_install_command` to your install command. |
 | Fork PRs not reviewed | Intentional — the same-repo guard keeps secrets away from fork code. |

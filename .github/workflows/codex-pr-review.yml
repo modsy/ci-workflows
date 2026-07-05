@@ -78,17 +78,18 @@ on:
     secrets:
       CODEX_ACCESS_TOKEN:
         description: >
-          OpenAI API key (sk-*), agent-identity JWT, or personal access token
-          (at-*) for the Codex CLI. For ChatGPT Business/Plus accounts, use
-          CODEX_AUTH_JSON instead.
+          PREFERRED. A static Codex credential: OpenAI API key (sk-*),
+          agent-identity JWT, or personal access token (at-*). It has no
+          rotating refresh token, so concurrent CI runs cannot race it. Use
+          this for CI.
         required: false
 
       CODEX_AUTH_JSON:
         description: >
-          Full contents of ~/.codex/auth.json from a machine where `codex auth`
-          has been run. Preferred over CODEX_ACCESS_TOKEN for ChatGPT accounts
-          because it includes the refresh token Codex uses to maintain sessions.
-          Obtain with: cat ~/.codex/auth.json
+          FALLBACK ONLY. Full contents of ~/.codex/auth.json from `codex auth`.
+          It carries a single-use rotating refresh token that breaks under
+          concurrent CI runs ("refresh token already used" / 401). Prefer
+          CODEX_ACCESS_TOKEN. Obtain with: cat ~/.codex/auth.json
         required: false
 
     outputs:
@@ -488,14 +489,13 @@ jobs:
           export CODEX_HOME="$RUNNER_TEMP/codex-home"
           mkdir -p "$CODEX_HOME"
 
-          # Prefer CODEX_AUTH_JSON (full auth.json from `codex auth` — includes
-          # refresh token so Codex can route through chatgpt.com in CI).
-          # Must be written to CODEX_HOME, not $HOME/.codex — Codex reads from CODEX_HOME.
-          if [ -n "${CODEX_AUTH_JSON:-}" ]; then
-            echo "Auth: writing full auth.json to CODEX_HOME (CODEX_AUTH_JSON)"
-            printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
-            unset CODEX_ACCESS_TOKEN CODEX_AUTH_JSON
-          else
+          # Prefer CODEX_ACCESS_TOKEN: a static credential (agent-identity JWT,
+          # at- PAT, or sk- API key) with no rotating refresh token, so
+          # concurrent CI runs cannot race it. CODEX_AUTH_JSON is a fallback
+          # only; its single-use refresh token breaks under concurrency
+          # ("refresh token already used" / 401). Prefer the static token.
+          # auth.json must be written to CODEX_HOME, not $HOME/.codex.
+          if [ -n "${CODEX_ACCESS_TOKEN:-}" ]; then
             case "$CODEX_ACCESS_TOKEN" in
               at-*)  echo "Auth: personal access token (at-)" ;;
               sk-*)  echo "Auth: OpenAI API key (sk-) → OPENAI_API_KEY"
@@ -508,6 +508,10 @@ jobs:
                      unset CODEX_ACCESS_TOKEN ;;
               *)     echo "Auth: other/opaque token — passing as CODEX_ACCESS_TOKEN" ;;
             esac
+          else
+            echo "Auth: writing full auth.json to CODEX_HOME (CODEX_AUTH_JSON fallback)"
+            printf '%s' "$CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"
+            unset CODEX_ACCESS_TOKEN CODEX_AUTH_JSON
           fi
 
           prompt_file="$RUNNER_TEMP/codex-pr-review-prompt.md"
