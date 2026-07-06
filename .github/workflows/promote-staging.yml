@@ -1,0 +1,59 @@
+name: Promote to staging (Reusable)
+# Called by a Spec Tool repo's one-click "Promote to staging" workflow.
+# Fast-forwards the target branch (staging) to the base branch (main). It is
+# FAST-FORWARD ONLY: if staging has commits not on main (diverged), it aborts
+# rather than force-push, so nothing is ever clobbered. Run it from the caller
+# repo's Actions tab ("Run workflow").
+
+on:
+  workflow_call:
+    inputs:
+      base:
+        description: "Source branch to promote from."
+        required: false
+        type: string
+        default: "main"
+      target:
+        description: "Deploy branch to fast-forward."
+        required: false
+        type: string
+        default: "staging"
+
+jobs:
+  promote:
+    name: Fast-forward ${{ inputs.target }} to ${{ inputs.base }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # persist-credentials (default true) so GITHUB_TOKEN can push the
+          # fast-forward back to the deploy branch.
+
+      - name: Fast-forward ${{ inputs.target }} to ${{ inputs.base }}
+        shell: bash
+        env:
+          BASE: ${{ inputs.base }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          git fetch origin "$BASE" "$TARGET"
+          base_sha="$(git rev-parse "origin/$BASE")"
+          target_sha="$(git rev-parse "origin/$TARGET")"
+
+          if [ "$base_sha" = "$target_sha" ]; then
+            echo "$TARGET is already at $BASE ($base_sha). Nothing to do."
+            exit 0
+          fi
+          # Fast-forward is only valid when TARGET is an ancestor of BASE, i.e.
+          # TARGET has no commits BASE lacks. Otherwise it is diverged and would
+          # require a force-push, which this workflow never does.
+          if ! git merge-base --is-ancestor "$target_sha" "$base_sha"; then
+            echo "::error::$TARGET has commits not on $BASE (diverged). Not fast-forwardable; refusing to force-push. Resolve manually."
+            exit 1
+          fi
+          git push origin "$base_sha:refs/heads/$TARGET"
+          echo "Promoted $BASE -> $TARGET ($base_sha)."
