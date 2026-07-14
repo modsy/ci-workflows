@@ -459,9 +459,38 @@ jobs:
             const inline = cand.slice(0, maxInline).map(({path,line,side,body}) => ({path,line,side,body}));
             const overflow = cand.slice(maxInline).map(c => `**\`${c.path}:${c.line}\`**: ${c.body}`);
 
+            // Copilot-style header: an explicit verdict with finding counts, so a
+            // clean run reads as a clear "no issues found" review, not silence.
+            const VERDICT_LABEL = {
+              APPROVE: "No issues found",
+              REQUEST_CHANGES: "Changes suggested",
+              COMMENT: "Comments only",
+            };
+            const VERDICT_ALIASES = {
+              CHANGES_REQUESTED: "REQUEST_CHANGES", REQUEST_CHANGE: "REQUEST_CHANGES",
+              APPROVED: "APPROVE", COMMENTED: "COMMENT",
+            };
+            const rawVerdict = String(review.verdict || "").trim().toUpperCase();
+            const verdictKey = VERDICT_ALIASES[rawVerdict] || rawVerdict;
+            let verdictNote = VERDICT_LABEL[verdictKey] || VERDICT_LABEL.COMMENT;
+            const counts = { blocking: 0, suggestion: 0, nitpick: 0 };
+            for (const c of rawComments) {
+              const s = String(c.severity || "suggestion").toLowerCase();
+              if (counts[s] !== undefined) counts[s]++;
+            }
+            const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+            const parts = [];
+            if (counts.blocking) parts.push(plural(counts.blocking, "issue"));
+            if (counts.suggestion) parts.push(plural(counts.suggestion, "suggestion"));
+            if (counts.nitpick) parts.push(plural(counts.nitpick, "nitpick"));
+            if (!parts.length && !rawComments.length) verdictNote = VERDICT_LABEL.APPROVE;
+            const findingsLine = parts.length ? parts.join(", ") : "no findings";
+
             let body = `${marker}`;
+            body += `\n## Pull request overview`;
             if (sha) body += `\n_Bedrock review of \`${sha}\`_`;
-            body += `\n\n_(advisory; never blocks merge)_\n\n${(review.summary||"").trim()}`;
+            body += `\n\n**Verdict:** ${verdictNote}, ${findingsLine} _(advisory; never blocks merge)_`;
+            body += `\n\n${(review.summary||"").trim()}`;
             const sec = (t, a) => a.length ? `\n\n---\n\n**${t}:**\n` + a.map(x => `- ${x}`).join("\n") : "";
             body += sec("Minor notes", minor) + sec("Findings on non-diff lines", nonDiff) + sec(`Additional findings (over the inline limit of ${maxInline})`, overflow);
             if (body.length > 65000) body = body.slice(0, 64950) + "\n\n_[truncated]_";
