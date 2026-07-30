@@ -78,7 +78,7 @@ jobs:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false
-    uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@v1
+    uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@v1.0.0
     with:
       pr_number: ${{ github.event.pull_request.number }}
     secrets:
@@ -177,22 +177,22 @@ You should never need a prompt file in a consuming repo.
 
 ## Versioning
 
-Pin callers to the `v1` tag:
-
-```yaml
-uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@v1
-```
-
-`v1` is a moving major alias, repointed at each `v1.x.y` release. Do not use `@main`:
-these workflows run with the caller's secrets and `pull-requests: write`, so tracking
-`main` would put every merge here into every consumer immediately. Pinning makes
-adopting a new reviewer version a deliberate promotion.
-
-For full reproducibility, pin an immutable patch tag or a commit SHA instead:
+Pin callers to an immutable patch tag:
 
 ```yaml
 uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@v1.0.0
 ```
+
+These workflows run with the caller's secrets and `pull-requests: write`. An immutable
+tag is the only ref where adopting a new reviewer version requires a change in the
+consuming repo, which is the point of pinning. A commit SHA works identically.
+
+Do **not** use `@main`: every merge here would reach every consumer immediately.
+
+A moving `v1` alias exists and is repointed at each release. It is a convenience for
+consumers who accept automatic adoption, not the recommended ref: because a tag can be
+re-pointed, `@v1` still lets a new version land in a credentialed job with no PR in the
+consuming repo.
 
 ### Cutting a release
 
@@ -200,6 +200,9 @@ uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@v1.0.0
 git tag -a v1.x.y -m "<summary>" && git push origin v1.x.y
 git tag -f v1 v1.x.y && git push -f origin v1
 ```
+
+Then bump the pinned tag in each consumer via PR. Consumers on `@v1` pick it up with no
+action, and no review.
 
 ## Troubleshooting
 
@@ -256,7 +259,7 @@ permissions:
 jobs:
   secret-scan:
     if: github.event.pull_request.draft == false
-    uses: modsy/ci-workflows/.github/workflows/secret-scan.yml@v1
+    uses: modsy/ci-workflows/.github/workflows/secret-scan.yml@v1.0.0
     with:
       scan_scope: "diff"       # or "full"
       fail_on_secrets: true    # false for report-only
