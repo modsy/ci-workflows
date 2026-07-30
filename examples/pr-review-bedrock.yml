@@ -22,7 +22,7 @@ permissions:
 jobs:
   review:
     if: github.event.pull_request.draft == false
-    uses: modsy/ci-workflows/.github/workflows/bedrock-pr-review.yml@main
+    uses: modsy/ci-workflows/.github/workflows/bedrock-pr-review.yml@v1
     with:
       pr_number: ${{ github.event.pull_request.number }}
       aws_role_arn: arn:aws:iam::052457202381:role/github-bedrock-pr-review
