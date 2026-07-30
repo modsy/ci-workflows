@@ -78,7 +78,7 @@ jobs:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false
-    uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@main
+    uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@v1
     with:
       pr_number: ${{ github.event.pull_request.number }}
     secrets:
@@ -177,10 +177,28 @@ You should never need a prompt file in a consuming repo.
 
 ## Versioning
 
-`@main` tracks the latest. Pin to a commit SHA for full reproducibility:
+Pin callers to the `v1` tag:
 
 ```yaml
-uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@<sha>
+uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@v1
+```
+
+`v1` is a moving major alias, repointed at each `v1.x.y` release. Do not use `@main`:
+these workflows run with the caller's secrets and `pull-requests: write`, so tracking
+`main` would put every merge here into every consumer immediately. Pinning makes
+adopting a new reviewer version a deliberate promotion.
+
+For full reproducibility, pin an immutable patch tag or a commit SHA instead:
+
+```yaml
+uses: modsy/ci-workflows/.github/workflows/codex-pr-review.yml@v1.0.0
+```
+
+### Cutting a release
+
+```bash
+git tag -a v1.x.y -m "<summary>" && git push origin v1.x.y
+git tag -f v1 v1.x.y && git push -f origin v1
 ```
 
 ## Troubleshooting
@@ -238,7 +256,7 @@ permissions:
 jobs:
   secret-scan:
     if: github.event.pull_request.draft == false
-    uses: modsy/ci-workflows/.github/workflows/secret-scan.yml@main
+    uses: modsy/ci-workflows/.github/workflows/secret-scan.yml@v1
     with:
       scan_scope: "diff"       # or "full"
       fail_on_secrets: true    # false for report-only

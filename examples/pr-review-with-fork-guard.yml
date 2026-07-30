@@ -58,7 +58,7 @@ jobs:
       (github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.draft == false)
 
-    uses: modsy/ci-workflows/.github/workflows/claude-pr-review.yml@main
+    uses: modsy/ci-workflows/.github/workflows/claude-pr-review.yml@v1
 
     with:
       pr_number: ${{ github.event.pull_request.number || inputs.pr_number }}
