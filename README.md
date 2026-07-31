@@ -73,8 +73,8 @@ concurrency:
 jobs:
   codex-review:
     # Same-repo guard: never runs for fork PRs, keeping credentials away from
-    # untrusted code. (Don't add workflow_dispatch: an arbitrary PR number
-    # would bypass this guard.)
+    # untrusted code. (Don't add workflow_dispatch to a `pull_request` caller:
+    # an arbitrary PR number would bypass this guard. See "Fork PRs" below.)
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false
@@ -168,10 +168,34 @@ You should never need a prompt file in a consuming repo.
 |---|---|
 | Secret isolation | Auth secrets are stored per org/repo and passed at call time. Never stored here. |
 | Prompt integrity | The prompt is read from this repo at the workflow's own commit, never from the PR — a PR can't change what the credentialed reviewer runs. |
-| Fork exfiltration | The caller's same-repo `if:` guard prevents the workflow (and its secrets) from running on fork PRs. |
+| Fork exfiltration | The caller's same-repo `if:` guard prevents the workflow (and its secrets) from running on fork PRs. See "Fork PRs" below for the `pull_request_target` case. |
 | Credential leak via git | `persist-credentials: false` keeps `GITHUB_TOKEN` out of git config. |
 | Script injection | GitHub context values reach the shell only as environment variables, never interpolated into `run:` blocks. |
 | Sandbox | Codex runs `--ephemeral --sandbox workspace-write`: no persistent state, writes scoped to the workspace. |
+
+---
+
+## Fork PRs
+
+Whether `workflow_dispatch` is safe on a caller depends entirely on its trigger. There is
+no single rule, so pick the row that matches your repo.
+
+| Your repo | Trigger | `workflow_dispatch` | Example |
+|---|---|---|---|
+| Never receives fork PRs | `pull_request` | Optional. There is no fork guard to bypass, so it only skips the draft check. | [`pr-review-internal.yml`](examples/pr-review-internal.yml) |
+| Receives fork PRs, don't review them | `pull_request` + same-repo `if:` | **No.** Dispatch runs in base context *with* secrets against an operator-supplied `pr_number`, which is precisely the bypass the guard exists to prevent. | the quick-start caller above |
+| Receives fork PRs, want them reviewed | `pull_request_target` + same-repo `if:` | Yes, and it is the only way in. Read the caveat below first. | [`pr-review-with-fork-guard.yml`](examples/pr-review-with-fork-guard.yml) |
+
+Most repos are row 2. Reach for `pull_request_target` only if you genuinely need fork PRs
+reviewed, and understand what you are accepting.
+
+**The `pull_request_target` caveat.** That trigger runs in the base-branch context and has
+repo secrets, which is why fork review is possible at all. The same-repo `if:` blocks
+automatic runs on forks; `workflow_dispatch` is the deliberate hatch so a maintainer can
+review a fork PR by hand. But the reviewer still checks out `refs/pull/N/merge`, which is
+the fork's code. The only thing standing between a malicious fork and your secrets is a
+maintainer having actually read the diff before dispatching. That is a real control, and a
+human one. Do not treat it as equivalent to the same-repo guard.
 
 ---
 

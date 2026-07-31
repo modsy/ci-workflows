@@ -2,6 +2,10 @@
 #
 # Claude AI PR review — for repos with internal contributors only (no fork PRs).
 #
+# workflow_dispatch is safe here only because there is no fork guard to bypass:
+# this variant assumes the repo never receives fork PRs. If yours can, use
+# pr-review-with-fork-guard.yml instead. See "Fork PRs" in README.md.
+#
 # Triggers mirror GitHub Copilot code review:
 #   opened:            review when a non-draft PR is first opened.
 #   synchronize:       re-review on every new push.
