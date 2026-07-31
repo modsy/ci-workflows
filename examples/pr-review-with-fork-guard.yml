@@ -11,6 +11,10 @@
 # automatic reviews to same-repo PRs only. workflow_dispatch is allowed through
 # so maintainers can manually review a fork PR they have inspected and trust.
 #
+# The dispatch hatch is only as strong as the maintainer who uses it: the review
+# still checks out the fork's code with secrets present. See the "Fork PRs"
+# section in README.md before adopting this variant.
+#
 # DO NOT remove or weaken the if: condition.
 # DO NOT use persist-credentials: true — the reusable workflow already uses
 # persist-credentials: false.
