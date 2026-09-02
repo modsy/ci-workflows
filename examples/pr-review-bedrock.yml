@@ -1,17 +1,33 @@
 # .github/workflows/pr-review.yml
 #
-# Bedrock PR review (modsy standard). Authenticates to AWS via GitHub OIDC,
-# no API token to manage. Advisory, non-blocking. Uses a non-Claude model
-# (Amazon Nova) by default for reviewer independence.
+# Bedrock PR review (modsy standard). Authenticates to AWS via GitHub OIDC, no
+# API token to manage. Advisory, non-blocking. The finding pass defaults to a
+# non-Claude model (GPT-5.6 Terra) so the reviewer is independent of the Claude
+# Code that authors the change; the adjudicator that rechecks each finding
+# defaults to Sonnet 4.6.
 #
 # Copy to .github/workflows/pr-review.yml in your repo and set aws_role_arn to
 # a role that allows bedrock:Converse (trusted for your repo via OIDC).
+#
+# The issue_comment and pull_request_review_comment triggers are what make
+# on-demand review work:
+#
+#   @bedrock-review           re-review the current HEAD
+#   @bedrock-review dismiss   delete every finding this reviewer posted
+#
+# Drop those two triggers if you only want automatic review on push. Keep the
+# phrase in the `if` below identical to the reviewer's trigger_phrase input,
+# or comments will spin up a runner only to be ignored.
 
 name: PR Review
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
 
 permissions:
   contents: read
@@ -21,9 +37,23 @@ permissions:
 
 jobs:
   review:
-    if: github.event.pull_request.draft == false
+    # Draft PRs are skipped by the reusable workflow itself, so do not filter
+    # them here: `github.event.pull_request` is absent on issue_comment events,
+    # and a draft check at this level would swallow every on-demand request.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       contains(github.event.comment.body, '@bedrock-review')) ||
+      (github.event_name == 'pull_request_review_comment' &&
+       contains(github.event.comment.body, '@bedrock-review'))
     uses: modsy/ci-workflows/.github/workflows/bedrock-pr-review.yml@v1.0.0
     with:
-      pr_number: ${{ github.event.pull_request.number }}
       aws_role_arn: arn:aws:iam::052457202381:role/github-bedrock-pr-review
-      # model_id: us.amazon.nova-pro-v1:0   # override if needed
+      # pr_number is resolved from the triggering event; pass it only for
+      # workflow_dispatch.
+      #
+      # model_id: us.amazon.nova-pro-v1:0     # override the finding model
+      # min_confidence: high                  # post only high-confidence findings
+      # adjudicate: false                     # skip the verification pass
+      # review_guide_path: .github/review-guide.md

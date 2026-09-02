@@ -1,0 +1,35 @@
+name: Tests
+
+# Validates this repo's own reusable workflows. The reconcile logic that decides
+# which review comments to post, move, keep, or delete lives inside
+# bedrock-pr-review.yml; tests/reconcile.test.mjs extracts that region from the
+# YAML and exercises it, so the workflow file is the only copy.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Workflow tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Reconcile logic tests
+        run: node --test tests/
+
+      # Every workflow here must be loadable as YAML and every embedded script
+      # must parse. A raw control character or an unbalanced brace inside a
+      # block scalar otherwise fails at dispatch time in a consumer repo, where
+      # it is far more expensive to notice.
+      - name: Validate embedded scripts
+        run: python3 scripts/validate-workflows.py

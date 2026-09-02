@@ -243,6 +243,119 @@ action, and no review.
 
 ---
 
+## `bedrock-pr-review`: AI code review through your own AWS account
+
+The same review shape as `codex-pr-review`, but the model call goes to AWS Bedrock and
+authentication is GitHub OIDC into an IAM role, so there is no API token to store or
+rotate and no code leaves your AWS boundary. Advisory and non-blocking, like the Codex
+reviewer.
+
+Its review lifecycle follows the FinalWalk standard
+([`digital-analytics-len/FinalWalk`](https://github.com/digital-analytics-len/FinalWalk),
+ADR-004), because positional comment identity is what makes an AI reviewer noisy:
+
+- **Findings survive edits that move them.** A comment's identity is the literal source
+  text of the line it sits on, hashed, not the line number. An unrelated change earlier
+  in the file no longer deletes and re-posts every finding below it, so an
+  acknowledgement or a resolution survives the next push.
+- **Resolving a thread dismisses that finding for good.** Resolution is the dismissal
+  signal. The exact finding is suppressed on every later run, and so is a nearby
+  reworded restatement of it (same file, within 10 lines, claim-token similarity
+  ≥ 0.35). Each suppression prints a `::notice::` in the run log, so nothing is dropped
+  silently.
+- **Re-reviews converge instead of treadmilling.** A finding the model does not re-emit
+  is deleted as fixed only when the code it anchors on actually changed since the last
+  reviewed commit. On unchanged code, non-reemission is sampling noise: the code cannot
+  have been fixed by not changing. A restatement of a claim already open on a nearby
+  thread reconciles with that thread rather than posting a duplicate.
+- **A thread a human replied to is never destroyed.** Not on a move, not on a rescan.
+- **One summary comment, updated in place.** Instead of a new review per push. It stamps
+  the commit it reviewed, which is also how the next run knows what to skip.
+- **Every finding is rechecked before it posts.** An adjudication pass sends each
+  candidate back with the surrounding source and drops the ones that source refutes
+  (a "missing check" whose excerpt contains the check), plus duplicates, speculation
+  with no named mechanism, and anything contradicting your review guide. It is
+  fail-open: an adjudicator error keeps the full candidate set rather than losing
+  findings.
+
+### Caller
+
+Copy [`examples/pr-review-bedrock.yml`](examples/pr-review-bedrock.yml) to
+`.github/workflows/pr-review.yml` and set `aws_role_arn`. The role must allow
+`bedrock:InvokeModel` / `bedrock:Converse` on the model and trust your repo via OIDC.
+No secrets are needed.
+
+Keeping the `issue_comment` and `pull_request_review_comment` triggers enables:
+
+| Comment | Effect |
+|---|---|
+| `@bedrock-review` | Re-review the current HEAD, even if it was already reviewed or the PR is a draft. |
+| `@bedrock-review dismiss` | Delete every finding this reviewer posted. Resolved threads are left as the permanent record. |
+
+### Make it sharper per repo
+
+Drop a `.github/review-guide.md` with your project's actual blocker and architecture
+rules. It is fed to both passes, and the adjudicator drops any finding that contradicts
+it. Concrete rules that point at real defects work; style preferences do not.
+
+```markdown
+# Review guide
+
+## Blocker rules
+- No user-controlled input may reach shell execution or dynamic eval.
+- Auth checks must fail closed when user, role, tenant, or scope is missing.
+
+## Architecture rules
+- Falcon aggregates and reshapes; business rules belong in TIM or ItemLib.
+- API handlers call services, not repositories directly.
+```
+
+### Inputs
+
+| Input | Required | Default | Description |
+|---|---|---|---|
+| `aws_role_arn` | **Yes** | n/a | IAM role assumed via GitHub OIDC. |
+| `aws_region` | No | `us-east-1` | Bedrock region. |
+| `model_id` | No | `openai.gpt-5.6-terra` | Finding model. `openai.*` tiers use the Responses API on bedrock-mantle; everything else uses Converse. |
+| `adjudicator_model_id` | No | `us.anthropic.claude-sonnet-4-6-v1:0` | Model for the verification pass. Precision is model-insensitive once verification is on, but the judgment's recall is not: a weak judge silently drops real hedged findings, so this stays strong regardless of the finding model. |
+| `adjudicate` | No | `true` | Run the verification pass. |
+| `min_confidence` | No | `medium` | Drop findings below this self-reported confidence (`low`/`medium`/`high`). A finding with no confidence field counts as `medium`, so an omitted field never silently drops it. |
+| `inline_min_severity` | No | `suggestion` | Minimum severity that opens an inline thread. Below the floor goes under "Minor notes". |
+| `max_inline_comments` | No | `10` | Cap on inline threads per run; overflow is listed in the body. |
+| `max_files` | No | `50` | Skip PRs touching more files than this; `0` disables. A PR far over the cap blows the diff budget and yields shallow findings. |
+| `review_guide_path` | No | `.github/review-guide.md` | Project rules, fed to both passes. A missing file is not an error. |
+| `trigger_phrase` | No | `@bedrock-review` | On-demand review phrase. Must match the phrase in the caller's `if`. |
+| `pr_number` | No | auto | Resolved from the triggering event; pass it only for `workflow_dispatch`. |
+| `max_tokens` | No | `4096` | Max tokens per model response. |
+| `debounce_seconds` | No | `30` | Collapse a burst of pushes into one review. Never applied to an on-demand request. |
+
+Dependabot PRs are skipped: they run without access to repo or org secrets, so the role
+assumption cannot succeed, and a no-op beats a red check.
+
+### Outputs
+
+| Output | Description |
+|---|---|
+| `review_url` | URL of the persistent review summary comment. |
+
+### Tests
+
+The reconcile logic (which comments to post, move, keep, or delete) is unit-tested.
+`tests/reconcile.test.mjs` extracts the workflow's `PURE LOGIC` region from the YAML at
+test time and runs it, so there is no second copy to drift out of sync:
+
+```bash
+node --test tests/
+python3 scripts/validate-workflows.py
+```
+
+`validate-workflows.py` loads every workflow here as YAML and parses each embedded
+bash, Python, and JavaScript block. A reusable workflow only fails when a consumer
+dispatches it, so a syntax error in a block scalar is otherwise invisible until it
+breaks somebody else's PR.
+
+---
+
 ## `secret-scan`: block secrets and flag PII on every PR
 
 A CI-side gate that stops hardcoded secrets (API keys, tokens, private keys,

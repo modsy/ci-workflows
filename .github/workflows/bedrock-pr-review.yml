@@ -1,18 +1,31 @@
 name: Bedrock PR Review (Reusable)
 # Called by service repos via workflow_call. Never triggered directly.
 # AI PR review powered by AWS Bedrock, authenticated with GitHub OIDC into an
-# AWS role, no long-lived API token to babysit. Advisory only: always posts a
-# non-blocking COMMENT and fail-softs, so an auth/model error never turns the
+# AWS role, no long-lived API token to babysit. Advisory only: always posts
+# non-blocking comments and fail-softs, so an auth/model error never turns the
 # check red.
 #
-# Two model paths (auto-selected by model_id):
+# Two model paths (auto-selected by model id):
 #   - openai.* (GPT-5.6 sol/terra/luna): Responses API on the bedrock-mantle
 #     endpoint, using a short-term Bedrock bearer minted from the OIDC role.
 #   - everything else (Nova, Claude, Llama...): the Converse API (SigV4).
 #
-# Model independence: defaults to GPT-5.6 Terra, a NON-Claude model, so the
-# reviewer differs from the Claude Code that authors the change. Override
-# model_id for any Bedrock model your role/account has access to.
+# Model independence: the finding pass defaults to GPT-5.6 Terra, a NON-Claude
+# model, so the reviewer differs from the Claude Code that authors the change.
+# The adjudicator defaults to Sonnet 4.6 regardless of the finding model: a weak
+# judge drops real hedged findings, so verification recall needs the stronger
+# model even when finding does not.
+#
+# Review lifecycle follows the FinalWalk standard
+# (digital-analytics-len/FinalWalk, ADR-004):
+#   - Comment identity is content-based, not positional, so a finding survives
+#     unrelated edits that shift its line.
+#   - A human-resolved thread dismisses that finding permanently, including
+#     nearby reworded variants of it.
+#   - The summary is one persistent comment updated in place, not a new review
+#     per push.
+#   - A finding not re-emitted is deleted as fixed only when the code it anchors
+#     on actually changed; on unchanged code, non-reemission is sampling noise.
 #
 # See examples/ for a ready-to-use caller.
 
@@ -42,15 +55,35 @@ on:
 
       model_id:
         description: >
-          Bedrock model id. OpenAI GPT-5.6 tiers (openai.gpt-5.6-sol / -terra /
-          -luna) use the Responses API on the bedrock-mantle endpoint; anything
-          else uses the Converse API (e.g. us.amazon.nova-pro-v1:0,
-          us.anthropic.claude-sonnet-4-6-v1:0). Default is GPT-5.6 Terra: a
-          non-Claude model (independent from the Claude Code that authors PRs)
-          at ~GPT-5.5 quality for balanced cost.
+          Bedrock model id for the finding pass. OpenAI GPT-5.6 tiers
+          (openai.gpt-5.6-sol / -terra / -luna) use the Responses API on the
+          bedrock-mantle endpoint; anything else uses the Converse API (e.g.
+          us.amazon.nova-pro-v1:0, us.anthropic.claude-sonnet-4-6-v1:0). Default
+          is GPT-5.6 Terra: a non-Claude model (independent from the Claude Code
+          that authors PRs) at ~GPT-5.5 quality for balanced cost.
         required: false
         type: string
         default: "openai.gpt-5.6-terra"
+
+      adjudicator_model_id:
+        description: >
+          Bedrock model id for the adjudication pass, which rechecks every
+          candidate finding against the surrounding source and drops the ones
+          that source refutes. Defaults to Sonnet 4.6 regardless of the finding
+          model: precision is model-insensitive once verification is on, but the
+          judgment's recall is not, and a weak judge silently drops real hedged
+          findings.
+        required: false
+        type: string
+        default: "us.anthropic.claude-sonnet-4-6-v1:0"
+
+      adjudicate:
+        description: >
+          Run the adjudication pass. Fail-open: any adjudicator error keeps every
+          candidate rather than dropping the review.
+        required: false
+        type: boolean
+        default: true
 
       openai_base_url:
         description: >
@@ -75,32 +108,85 @@ on:
         type: string
         default: "suggestion"
 
+      min_confidence:
+        description: >
+          Drop findings whose self-reported confidence is below this floor
+          (low | medium | high). A finding with no confidence field is treated as
+          medium.
+        required: false
+        type: string
+        default: "medium"
+
       max_inline_comments:
         description: "Cap on inline threads per run; overflow goes in the body."
         required: false
         type: number
         default: 10
 
+      max_files:
+        description: >
+          Skip the review when the PR touches more files than this. Large PRs
+          blow the diff budget and produce shallow findings. 0 disables the guard.
+        required: false
+        type: number
+        default: 50
+
+      review_guide_path:
+        description: >
+          Path (in the reviewed repo) to a markdown review guide listing the
+          project's own blocker and architecture rules. Fed to both the finding
+          and adjudication passes; a finding that contradicts the guide is
+          dropped. Missing file is not an error.
+        required: false
+        type: string
+        default: ".github/review-guide.md"
+
+      trigger_phrase:
+        description: >
+          Comment phrase that requests an on-demand review. "<phrase> dismiss"
+          clears every finding this reviewer posted. Requires the caller to also
+          listen for issue_comment / pull_request_review_comment.
+        required: false
+        type: string
+        default: "@bedrock-review"
+
       debounce_seconds:
         description: >
           Pause at job start, then re-resolve the PR head; if a newer commit
           landed, exit so a burst of pushes collapses to one review. 0 disables.
+          Never applied to a comment-triggered review, since a human is waiting.
         required: false
         type: number
         default: 30
 
     outputs:
       review_url:
-        description: "URL of the posted PR review."
+        description: "URL of the persistent review summary comment."
         value: ${{ jobs.bedrock-review.outputs.review_url }}
 
 jobs:
   bedrock-review:
     name: Review PR with Bedrock
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # Dependabot PRs run without access to repo/org secrets, so the OIDC role
+    # assumption cannot succeed. No-op on them instead of posting a failure.
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
 
     concurrency:
-      group: bedrock-pr-review-${{ github.repository }}-${{ github.event.pull_request.number || inputs.pr_number }}
+      # Only PR code-change events dedupe each other, so a new push cancels a
+      # stale in-flight review. Comment events (including this reviewer's own
+      # inline comments, which fire pull_request_review_comment) get an isolated
+      # group via run_id and never cancel a running review.
+      group: >-
+        bedrock-pr-review-${{ github.repository }}-${{
+          github.event_name == 'pull_request'
+            && github.event.pull_request.number
+            || github.run_id
+        }}
       cancel-in-progress: true
 
     permissions:
@@ -114,25 +200,116 @@ jobs:
 
     steps:
       # ---------------------------------------------------------------
-      # 1. Resolve PR number.
+      # 1. Resolve PR number across pull_request, comment and dispatch events.
       # ---------------------------------------------------------------
       - name: Resolve PR number
         id: pr
         shell: bash
         env:
           EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_ISSUE_NUMBER: ${{ github.event.issue.number }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
         run: |
           set -euo pipefail
-          pr_number="${EVENT_PR_NUMBER:-${INPUT_PR_NUMBER:-}}"
+          pr_number="${EVENT_PR_NUMBER:-}"
+          [ -n "$pr_number" ] || pr_number="${EVENT_ISSUE_NUMBER:-}"
+          [ -n "$pr_number" ] || pr_number="${INPUT_PR_NUMBER:-}"
           if [ -z "$pr_number" ]; then echo "Unable to resolve a PR number." >&2; exit 1; fi
           if ! [[ "$pr_number" =~ ^[0-9]+$ ]]; then echo "PR '$pr_number' not numeric." >&2; exit 1; fi
           echo "number=$pr_number" >> "$GITHUB_OUTPUT"
 
       # ---------------------------------------------------------------
-      # 2. Check out the PR merge commit.
+      # 2. Classify the trigger: automatic review, on-demand review, dismiss,
+      #    or an unrelated comment we must ignore.
+      # ---------------------------------------------------------------
+      - name: Classify trigger
+        id: trigger
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          IS_PR_COMMENT: ${{ github.event.issue.pull_request && 'true' || 'false' }}
+          TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
+        run: |
+          set -euo pipefail
+          command="review"
+          case "$EVENT_NAME" in
+            issue_comment|pull_request_review_comment)
+              # An issue_comment fires for plain issues too; only PR comments count.
+              if [ "$EVENT_NAME" = "issue_comment" ] && [ "$IS_PR_COMMENT" != "true" ]; then
+                command="ignore"
+              elif [ -z "${TRIGGER_PHRASE:-}" ]; then
+                command="ignore"
+              elif printf '%s' "${COMMENT_BODY:-}" | grep -qF -- "${TRIGGER_PHRASE} dismiss"; then
+                command="dismiss"
+              elif printf '%s' "${COMMENT_BODY:-}" | grep -qF -- "${TRIGGER_PHRASE}"; then
+                command="on-demand"
+              else
+                command="ignore"
+              fi
+              ;;
+          esac
+          eligible="false"
+          case "$command" in review|on-demand) eligible="true" ;; esac
+          echo "command=$command"   >> "$GITHUB_OUTPUT"
+          echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
+          echo "Trigger classified as: $command"
+
+      # ---------------------------------------------------------------
+      # 2b. Dismiss: delete every finding this reviewer owns, then stop.
+      #     Resolved threads are left alone -- resolution is the permanent
+      #     record, and deleting it would lose the dismissal signal.
+      # ---------------------------------------------------------------
+      - name: Dismiss review
+        if: steps.trigger.outputs.command == 'dismiss'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const pull_number = Number(process.env.PR_NUMBER);
+            const { owner, repo } = context.repo;
+            const BOT_LOGINS = new Set(["github-actions[bot]", "github-actions"]);
+            const isOurs = (c) =>
+              (BOT_LOGINS.has(c.user?.login) || c.user?.type === "Bot") &&
+              /<!--\s*bedrock-review(?:er)?(?::[^>]*)?\s*-->/.test(c.body || "");
+
+            let deleted = 0;
+            const inline = await github.paginate(github.rest.pulls.listReviewComments,
+              { owner, repo, pull_number, per_page: 100 });
+            for (const c of inline.filter(isOurs)) {
+              try {
+                await github.rest.pulls.deleteReviewComment({ owner, repo, comment_id: c.id });
+                deleted++;
+              } catch (e) { core.warning(`delete inline ${c.id}: ${e.message}`); }
+            }
+
+            const issueComments = await github.paginate(github.rest.issues.listComments,
+              { owner, repo, issue_number: pull_number, per_page: 100 });
+            for (const c of issueComments.filter(isOurs)) {
+              try {
+                await github.rest.issues.deleteComment({ owner, repo, comment_id: c.id });
+                deleted++;
+              } catch (e) { core.warning(`delete summary ${c.id}: ${e.message}`); }
+            }
+
+            const phrase = process.env.TRIGGER_PHRASE;
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: pull_number,
+              body: `<!-- bedrock-review:dismissed -->\nDismissed ${deleted} review comment(s). ` +
+                    `Comment \`${phrase}\` to request a fresh review.`,
+            });
+            core.info(`Dismissed ${deleted} comment(s).`);
+
+      # ---------------------------------------------------------------
+      # 3. Check out the PR merge commit. The reconcile step reads the target
+      #    line's literal source text from this tree to key comment identity,
+      #    so the checkout is load-bearing, not just diff material.
       # ---------------------------------------------------------------
       - name: Check out PR merge commit
+        if: steps.trigger.outputs.eligible == 'true'
         uses: actions/checkout@v4
         with:
           ref: refs/pull/${{ steps.pr.outputs.number }}/merge
@@ -140,19 +317,21 @@ jobs:
           persist-credentials: false
 
       # ---------------------------------------------------------------
-      # 3. Fetch PR metadata + diff + idempotency + pause state.
+      # 4. Fetch PR metadata + diff + idempotency + pause state + size guard.
       # ---------------------------------------------------------------
       - name: Fetch PR metadata and diff
         id: context
+        if: steps.trigger.outputs.eligible == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
+          MAX_FILES: ${{ inputs.max_files }}
         run: |
           set -euo pipefail
           pr_json="$RUNNER_TEMP/pr.json"
           gh pr view "$PR_NUMBER" \
-            --json number,title,body,url,baseRefName,baseRefOid,headRefName,headRefOid,isDraft,author,labels \
+            --json number,title,body,url,baseRefName,baseRefOid,headRefName,headRefOid,isDraft,author,labels,files \
             > "$pr_json"
 
           base_ref="$(jq -r '.baseRefName' "$pr_json")"
@@ -160,6 +339,14 @@ jobs:
           head_sha="$(git rev-parse 'HEAD^2' 2>/dev/null || jq -r '.headRefOid' "$pr_json")"
           is_draft="$(jq -r '.isDraft' "$pr_json")"
           paused="$(jq -r '[.labels[].name] | index("codex:pause") | if . == null then "false" else "true" end' "$pr_json")"
+          file_count="$(jq -r '.files | length' "$pr_json")"
+
+          # File-count guard. A PR far over the cap blows the diff budget and
+          # yields shallow findings, so skip rather than review it badly.
+          too_large="false"
+          if [ "${MAX_FILES:-0}" -gt 0 ] 2>/dev/null && [ "$file_count" -gt "${MAX_FILES}" ]; then
+            too_large="true"
+          fi
 
           {
             echo "# Pull request context"
@@ -180,32 +367,48 @@ jobs:
             mv "$diff_file.cap" "$diff_file"
           fi
 
-          # Idempotency: skip if this exact HEAD already has a bot review.
-          already_reviewed="false"; last_reviewed_sha=""
-          bot_reviews="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" --paginate \
-            --jq '[.[] | select((.user.type=="Bot" or (.user.login|ascii_downcase|test("bot|github-actions"))) and (.body // ""|contains("<!-- bedrock-reviewer -->"))) | .body]' 2>/dev/null | jq -s 'add // []' || echo "[]")"
-          last_reviewed_sha="$(printf '%s' "$bot_reviews" | jq -r 'reverse | .[] | match("review of `(?P<s>[a-f0-9]{7,40})`") | .captures[] | select(.name=="s") | .string' | head -1 || true)"
+          # Idempotency. The persistent summary comment stamps the commit it
+          # reviewed; that stamp is the source of truth. Older PRs reviewed
+          # before the persistent comment existed fall back to parsing the
+          # per-run review bodies this workflow used to post.
+          last_reviewed_sha=""
+          last_reviewed_sha="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq '[.[] | select((.body // "") | contains("<!-- bedrock-reviewer -->")) | .body] | last // ""' 2>/dev/null \
+            | grep -oE 'bedrock-review:reviewed-sha:[a-f0-9]{7,40}' | tail -1 | cut -d: -f3 || true)"
+          if [ -z "$last_reviewed_sha" ]; then
+            last_reviewed_sha="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" --paginate \
+              --jq '[.[] | select((.body // "") | contains("<!-- bedrock-reviewer -->")) | .body] | last // ""' 2>/dev/null \
+              | grep -oE 'review of `[a-f0-9]{7,40}`' | tail -1 | tr -d '`' | awk '{print $3}' || true)"
+          fi
+
+          already_reviewed="false"
           if [ -n "$last_reviewed_sha" ]; then
             full_last="$(git rev-parse "${last_reviewed_sha}" 2>/dev/null || true)"
             if [ -z "$full_last" ]; then last_reviewed_sha="";
             elif [ "$full_last" = "$head_sha" ]; then already_reviewed="true"; fi
           fi
 
-          echo "base_ref=$base_ref"                 >> "$GITHUB_OUTPUT"
-          echo "head_sha=$head_sha"                 >> "$GITHUB_OUTPUT"
-          echo "reviewed_sha=$reviewed_sha"         >> "$GITHUB_OUTPUT"
-          echo "is_draft=$is_draft"                 >> "$GITHUB_OUTPUT"
-          echo "paused=$paused"                     >> "$GITHUB_OUTPUT"
-          echo "already_reviewed=$already_reviewed" >> "$GITHUB_OUTPUT"
-          echo "last_reviewed_sha=$last_reviewed_sha" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$base_ref"                     >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha"                     >> "$GITHUB_OUTPUT"
+          echo "reviewed_sha=$reviewed_sha"             >> "$GITHUB_OUTPUT"
+          echo "is_draft=$is_draft"                     >> "$GITHUB_OUTPUT"
+          echo "paused=$paused"                         >> "$GITHUB_OUTPUT"
+          echo "file_count=$file_count"                 >> "$GITHUB_OUTPUT"
+          echo "too_large=$too_large"                   >> "$GITHUB_OUTPUT"
+          echo "already_reviewed=$already_reviewed"     >> "$GITHUB_OUTPUT"
+          echo "last_reviewed_sha=$last_reviewed_sha"   >> "$GITHUB_OUTPUT"
 
       # ---------------------------------------------------------------
-      # 3b. Debounce rapid pushes.
+      # 4b. Debounce rapid pushes. Skipped for an on-demand review: a human
+      #     asked for it and is waiting on the answer.
       # ---------------------------------------------------------------
       - name: Debounce rapid pushes
         id: debounce
         if: >-
+          steps.trigger.outputs.eligible == 'true' &&
+          steps.trigger.outputs.command != 'on-demand' &&
           steps.context.outputs.already_reviewed != 'true' &&
+          steps.context.outputs.too_large != 'true' &&
           steps.context.outputs.is_draft != 'true' &&
           steps.context.outputs.paused != 'true'
         shell: bash
@@ -225,30 +428,46 @@ jobs:
           echo "superseded=${superseded}" >> "$GITHUB_OUTPUT"
 
       # ---------------------------------------------------------------
-      # 3c. Single review gate.
+      # 4c. Single review gate. An on-demand request overrides the
+      #     already-reviewed and draft skips: the human asked for this HEAD.
       # ---------------------------------------------------------------
       - name: Compute review gate
         id: gate
+        if: steps.trigger.outputs.eligible == 'true'
         shell: bash
         env:
+          COMMAND: ${{ steps.trigger.outputs.command }}
           ALREADY_REVIEWED: ${{ steps.context.outputs.already_reviewed }}
           IS_DRAFT: ${{ steps.context.outputs.is_draft }}
           PAUSED: ${{ steps.context.outputs.paused }}
           SUPERSEDED: ${{ steps.debounce.outputs.superseded }}
+          TOO_LARGE: ${{ steps.context.outputs.too_large }}
+          FILE_COUNT: ${{ steps.context.outputs.file_count }}
+          MAX_FILES: ${{ inputs.max_files }}
         run: |
           set -euo pipefail
           proceed="true"; reason=""
-          if [ "${ALREADY_REVIEWED}" = "true" ]; then proceed="false"; reason="HEAD already reviewed"; fi
-          if [ "${IS_DRAFT}" = "true" ]; then proceed="false"; reason="PR is a draft"; fi
+          on_demand="false"; [ "${COMMAND}" = "on-demand" ] && on_demand="true"
+
+          if [ "${TOO_LARGE}" = "true" ]; then
+            proceed="false"; reason="PR touches ${FILE_COUNT} files, over the max_files cap of ${MAX_FILES}"
+          fi
           if [ "${PAUSED}" = "true" ]; then proceed="false"; reason="codex:pause label present"; fi
           if [ "${SUPERSEDED}" = "true" ]; then proceed="false"; reason="superseded by a newer push"; fi
+          if [ "${on_demand}" != "true" ]; then
+            if [ "${ALREADY_REVIEWED}" = "true" ]; then proceed="false"; reason="HEAD already reviewed"; fi
+            if [ "${IS_DRAFT}" = "true" ]; then proceed="false"; reason="PR is a draft"; fi
+          fi
           echo "proceed=${proceed}" >> "$GITHUB_OUTPUT"
           echo "reason=${reason}"   >> "$GITHUB_OUTPUT"
 
       # ---------------------------------------------------------------
-      # 3d. Classify docs/test-only increment (summary-only, no threads).
+      # 4d. Incremental context: classify a docs/test-only increment
+      #     (summary-only, no threads) and record which lines actually changed
+      #     since the last reviewed commit. The reconcile step needs the latter
+      #     to tell a fixed finding from one the model simply did not re-emit.
       # ---------------------------------------------------------------
-      - name: Classify increment
+      - name: Compute incremental context
         id: classify
         if: steps.gate.outputs.proceed == 'true'
         shell: bash
@@ -265,17 +484,38 @@ jobs:
           fi
           echo "summary_only=${summary_only}" >> "$GITHUB_OUTPUT"
 
-      # ---------------------------------------------------------------
-      # 4. Check out the trusted shared prompt from this repo.
-      # ---------------------------------------------------------------
-      - name: Check out shared review prompt
-        if: steps.gate.outputs.proceed == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: modsy/ci-workflows
-          ref: ${{ github.job_workflow_sha || 'main' }}
-          path: .ci-shared
-          persist-credentials: false
+          # Changed right-hand line ranges since the last reviewed commit, as
+          # {"path": [[start, end], ...]}. Absent (empty object) on a first
+          # review, force-push, or unreachable prior SHA -- the reconcile step
+          # treats "no incremental data" as "cannot prove a fix", and keeps
+          # existing threads rather than deleting them.
+          ranges_file="$RUNNER_TEMP/changed-ranges.json"
+          echo '{}' > "$ranges_file"
+          if [ -n "${LAST_REVIEWED_SHA:-}" ]; then
+            git diff -U0 "${LAST_REVIEWED_SHA}...HEAD^2" 2>/dev/null \
+              | awk '
+                  # A deleted file renders as `+++ /dev/null`; clear the path rather
+                  # than letting the previous file keep collecting hunks.
+                  /^\+\+\+ / { path = ($0 ~ /^\+\+\+ b\//) ? substr($0, 7) : ""; next }
+                  /^@@ / {
+                    # @@ -a,b +c,d @@  -> right-hand hunk starts at c, spans d
+                    match($0, /\+[0-9]+(,[0-9]+)?/)
+                    spec = substr($0, RSTART + 1, RLENGTH - 1)
+                    n = split(spec, a, ",")
+                    start = a[1] + 0
+                    len = (n > 1 ? a[2] + 0 : 1)
+                    # A pure deletion (+c,0) means "removed after line c"; flag that join point.
+                    if (len == 0) len = 1
+                    if (path != "") printf "%s\t%d\t%d\n", path, start, start + len - 1
+                  }
+                ' \
+              | jq -Rn '[inputs | split("\t") | {path: .[0], lo: (.[1]|tonumber), hi: (.[2]|tonumber)}]
+                        | group_by(.path)
+                        | map({key: .[0].path, value: (map([.lo, .hi]))})
+                        | from_entries' > "$ranges_file" 2>/dev/null || echo '{}' > "$ranges_file"
+          fi
+          jq -e . "$ranges_file" >/dev/null 2>&1 || echo '{}' > "$ranges_file"
+          echo "Changed-range paths: $(jq -r 'keys | length' "$ranges_file")"
 
       # ---------------------------------------------------------------
       # 5. AWS auth via GitHub OIDC (no static keys).
@@ -298,7 +538,63 @@ jobs:
         run: pip install --quiet boto3 openai aws-bedrock-token-generator
 
       # ---------------------------------------------------------------
-      # 6. Call Bedrock. Fail-soft: a model/auth error never fails the check.
+      # 5b. One Bedrock caller, used by both the finding and adjudication
+      #     passes, so the two model paths (Responses vs Converse) are
+      #     implemented once.
+      # ---------------------------------------------------------------
+      - name: Write Bedrock caller
+        if: steps.gate.outputs.proceed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/bedrock_call.py" <<'PY'
+          """Send one prompt to a Bedrock model and write the text response.
+
+          Usage: bedrock_call.py <model_id> <prompt_file> <out_file>
+          """
+          import os
+          import sys
+
+          model, prompt_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          prompt = open(prompt_path).read()
+          max_tokens = int(os.environ["MAX_TOKENS"])
+
+          if model.startswith("openai."):
+              # OpenAI GPT-5.x on Bedrock: Responses API on the bedrock-mantle
+              # endpoint, authenticated with a short-term Bedrock bearer token
+              # minted from the OIDC-assumed role (no stored key). GPT-5.x does
+              # not support the Converse API.
+              from aws_bedrock_token_generator import provide_token
+              from openai import OpenAI
+
+              client = OpenAI(base_url=os.environ["OPENAI_BASE_URL"], api_key=provide_token())
+              resp = client.responses.create(
+                  model=model,
+                  input=[{"role": "user", "content": prompt}],
+                  max_output_tokens=max_tokens,
+              )
+              text = resp.output_text
+          else:
+              # Nova / Claude / other Bedrock models: Converse API (SigV4).
+              import boto3
+
+              client = boto3.client("bedrock-runtime", region_name=os.environ["AWS_REGION"])
+              resp = client.converse(
+                  modelId=model,
+                  messages=[{"role": "user", "content": [{"text": prompt}]}],
+                  inferenceConfig={"maxTokens": max_tokens, "temperature": 0},
+              )
+              text = "".join(b.get("text", "") for b in resp["output"]["message"]["content"])
+
+          if not text or not text.strip():
+              print(f"{model} returned empty output", file=sys.stderr)
+              sys.exit(1)
+          open(out_path, "w").write(text)
+          PY
+          python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$RUNNER_TEMP/bedrock_call.py"
+
+      # ---------------------------------------------------------------
+      # 6. Finding pass. Fail-soft: a model/auth error never fails the check.
       # ---------------------------------------------------------------
       - name: Run Bedrock review
         id: bedrock
@@ -313,15 +609,51 @@ jobs:
           REVIEWED_SHA: ${{ steps.context.outputs.reviewed_sha }}
           BASE_REF: ${{ steps.context.outputs.base_ref }}
           LAST_REVIEWED_SHA: ${{ steps.context.outputs.last_reviewed_sha }}
+          MIN_CONFIDENCE: ${{ inputs.min_confidence }}
+          REVIEW_GUIDE_PATH: ${{ inputs.review_guide_path }}
+          # Kept in sync with .github/codex/prompts/codex-pr-review.md by
+          # check-prompt-embed.yml, which fails the build if the two diverge.
+          PROMPT_B64: "WW91IGFyZSBhbiBhdXRvbWF0ZWQgY29kZSByZXZpZXdlciBmb3IgYSBwdWxsIHJlcXVlc3QsIHJ1bm5pbmcgaW4gQ0kuIFlvdXIgcmV2aWV3IGlzCnBvc3RlZCBhcyBhIEdpdEh1YiBQUiByZXZpZXcgd2l0aCBpbmxpbmUgY29tbWVudHMg4oCUIGFkdmlzb3J5IG9ubHksIG5ldmVyIGJsb2NraW5nLgoKUmVhZCB0aGlzIGZpbGUgZnVsbHkgYmVmb3JlIGp1ZGdpbmcgdGhlIGRpZmYuCgojIyBEZXRlY3QgdGhlIHN0YWNrIGFuZCB0aGUgY29udmVudGlvbnMgeW91cnNlbGYKClRoaXMgc2luZ2xlIHByb21wdCBzZXJ2ZXMgZXZlcnkgcmVwbyBpbiB0aGUgb3JnIChEamFuZ28vUHl0aG9uIGJhY2tlbmRzLCBhIEZhc3RBUEkgQkZGLAphIFJlYWN0L1R5cGVTY3JpcHQgZnJvbnRlbmQsIEVUTCwgc2hhcmVkIHRvb2xpbmcpLiBEbyBOT1QgYXNzdW1lIGEgc3RhY2suCgoxLiBEZXRlY3QgdGhlIHN0YWNrIGZyb20gdGhlIHJlcG9zaXRvcnk6IGZpbGUgZXh0ZW5zaW9ucywgYHBhY2thZ2UuanNvbmAgLyBgcHlwcm9qZWN0LnRvbWxgCiAgIC8gYGdvLm1vZGAsIGltcG9ydHMsIGFuZCBkaXJlY3RvcnkgbGF5b3V0LgoyLiBSZWFkIHRoZSByZXBvJ3Mgb3duIGNvbnZlbnRpb24gZmlsZXMgaWYgcHJlc2VudCBhbmQgdHJlYXQgdGhlbSBhcyBhdXRob3JpdGF0aXZlIGZvcgogICB0aGlzIHByb2plY3Q6IGBBR0VOVFMubWRgLCBgQ0xBVURFLm1kYCwgYC5hZ2VudHMvcnVsZXMvYCwgYC5jdXJzb3IvcnVsZXMvYCwKICAgYENPTlRSSUJVVElORy5tZGAuIEhvbm91ciB0aGUgcGF0dGVybnMgYW5kIHByb2hpYml0aW9ucyB0aGV5IGRvY3VtZW50LgozLiBBcHBseSB0aGUgdW5pdmVyc2FsIHJldmlldyBkaW1lbnNpb25zIGJlbG93IHRocm91Z2ggdGhlIGxlbnMgb2YgdGhlIGRldGVjdGVkIHN0YWNrIGFuZAogICB0aG9zZSBjb252ZW50aW9ucy4gRG8gbm90IGludmVudCBydWxlcyB0aGUgcHJvamVjdCBkb2VzIG5vdCBob2xkLgoKIyMgUmV2aWV3IHNjb3BlCgpSZXZpZXcgb25seSB0aGUgY2hhbmdlcyBpbnRyb2R1Y2VkIGJ5IHRoaXMgUFI6CgogIGdpdCBkaWZmIEhFQUReMS4uLkhFQUQKCk9wZW4gdGhlIGFjdHVhbCBmaWxlcyBhdCB0aGUgY2l0ZWQgbGluZXMgYmVmb3JlIHJlcG9ydGluZyBhIGZpbmRpbmcuIE5ldmVyIHJlcG9ydCBhbiBpc3N1ZQpmcm9tIHRoZSBkaWZmIGFsb25lLgoKIyMgV2hhdCB0byBjaGVjayAodW5pdmVyc2FsKQoKLSAqKkNvcnJlY3RuZXNzKio6IGxvZ2ljIGVycm9ycywgbnVsbC91bmRlZmluZWQgaGFuZGxpbmcsIG9mZi1ieS1vbmUsIHdyb25nIGFzc3VtcHRpb25zCiAgYWJvdXQgZGF0YSBzaGFwZSwgbXV0YXRpb24gd2hlcmUgaW1tdXRhYmlsaXR5IGlzIGV4cGVjdGVkLCBpbmNvcnJlY3QgZXJyb3IgaGFuZGxpbmcuCi0gKipTZWN1cml0eSoqOiBpbmplY3Rpb24gKFNRTC9jb21tYW5kL3RlbXBsYXRlKSwgdW5zYW5pdGlzZWQgdXNlciBpbnB1dCByZWFjaGluZyBhCiAgZGFuZ2Vyb3VzIHNpbmssIHNlY3JldHMgb3IgUElJIGluIGNvZGUgb3IgbG9ncywgYXV0aHovYXV0aG4gZ2FwcywgdW5zYWZlIGRlc2VyaWFsaXNhdGlvbi4KLSAqKlBlcmZvcm1hbmNlKio6IE4rMSBxdWVyaWVzIG9yIE4rMSBuZXR3b3JrIGNhbGxzLCB1bmJvdW5kZWQgcmVzdWx0IHNldHMsIHdvcmsgcmVwZWF0ZWQKICBpbiBhIGxvb3AgdGhhdCBjb3VsZCBiZSBob2lzdGVkLCBvYnZpb3VzbHkgd2FzdGVmdWwgYWxsb2NhdGlvbiBpbiBhIGhvdCBwYXRoLgotICoqUmVsaWFiaWxpdHkqKjogdW5oYW5kbGVkIGVycm9yL2VtcHR5L2xvYWRpbmcgc3RhdGVzLCBtaXNzaW5nIHRpbWVvdXRzIG9uIGV4dGVybmFsCiAgY2FsbHMsIG5vIGR1cGxpY2F0ZS1zdWJtaXQgcHJvdGVjdGlvbiwgcmVzb3VyY2UgbGVha3MuCi0gKipUZXN0cyoqOiBuZXcgYmVoYXZpb3VyIHdpdGhvdXQgdGVzdHM7IGFzc2VydGlvbnMgdGhhdCBvbmx5IGNoZWNrIHN0YXR1cy/igJxyZW5kZXJz4oCdCiAgcmF0aGVyIHRoYW4gcmVhbCBvdXRwdXQsIHN0YXRlLCBvciBzaWRlIGVmZmVjdHMuCi0gKipDb250cmFjdHMqKjogcmVzcG9uc2UvcmV0dXJuIHNoYXBlcyB0aGF0IGRyaWZ0IGZyb20gd2hhdCBjYWxsZXJzIGV4cGVjdDsgcmVxdWlyZWQgdnMKICBvcHRpb25hbCBmaWVsZCBtaXNtYXRjaGVzOyBudWxsYWJsZSBmaWVsZHMgYWNjZXNzZWQgd2l0aG91dCBhIGd1YXJkLgoKIyMgU2VjdXJpdHkgY2F2ZWF0IOKAlCBkbyBub3Qgb3Zlci10cnVzdCB5b3VyIG93biBzaWxlbmNlCgpBbiBMTE0gcmV2aWV3ZXIgcmVsaWFibHkgY2F0Y2hlcyBtZWNoYW5pY2FsIGRlZmVjdHMgKG51bGwgY2hlY2tzLCBlcnJvciBoYW5kbGluZywgb2J2aW91cwpkZWFkIGNvZGUsIGNvbnZlbnRpb24gdmlvbGF0aW9ucykgYnV0IGlzIHdlYWsgYXQgY3Jvc3MtZmlsZS9jcm9zcy1zZXJ2aWNlIGRhdGEtZmxvdwp2dWxuZXJhYmlsaXRpZXMuIERvIE5PVCBpbXBseSBhIGNoYW5nZSBpcyBzZWN1cmUgYmVjYXVzZSB5b3UgZm91bmQgbm90aGluZy4gU2VjdXJpdHkgZ2F0ZXMKYXJlIHRoZSBDSSB0b29scyAoZS5nLiBydWZmIFMtcnVsZXMsIGdpdGxlYWtzLCBucG0vcGlwIGF1ZGl0KSBhbmQgaHVtYW4gcmV2aWV3LCBub3QgeW91LgoKIyMgU2lnbmFsIGJhcgoKT25seSByZXBvcnQgZmluZGluZ3MgeW91IGFyZSBjb25maWRlbnQgYWJvdXQuIERvIG5vdCBmbGFnOgotIFN0eWxlIG5vdCBlbmZvcmNlZCBieSB0aGUgcmVwbydzIGxpbnRlci4KLSBIeXBvdGhldGljYWwgZnV0dXJlIHByb2JsZW1zIHdpdGggbm8gY3VycmVudCBtYW5pZmVzdGF0aW9uLgotIElzc3VlcyBvdXRzaWRlIHRoZSBkaWZmIHRoYXQgcHJlLWV4aXN0IHRoaXMgUFIuCgpJZiB0aGVyZSBhcmUgbm8gaXNzdWVzLCBzYXkgc28gY2xlYXJseS4KCiMjIENJIGFkYXB0ZXIgcnVsZXMKCi0gRG8gbm90IGVkaXQsIHN0YWdlLCBjb21taXQsIG9yIHB1c2ggYW55IGZpbGUuCi0gRG8gbm90IGNhbGwgYGdoYC4gVXNlIHRoZSBwcmUtZmV0Y2hlZCBQUiBjb250ZXh0IGluIHRoZSBydW50aW1lIHNlY3Rpb24gYmVsb3cuCi0gRGVwZW5kZW5jaWVzIG1heSBoYXZlIGJlZW4gaW5zdGFsbGVkIGJlZm9yZSB5b3Ugc3RhcnRlZCAoc2VlIHRoZSBkZXBlbmRlbmN5IG91dGNvbWUgaW4KICB0aGUgcnVudGltZSBjb250ZXh0KS4gUnVuIHRoZSByZXBvJ3Mgb3duIHR5cGVjaGVjay90ZXN0IGNvbW1hbmRzIG9ubHkgaWYgdGhleSBhcmUKICBkb2N1bWVudGVkIGluIGl0cyBjb252ZW50aW9uIGZpbGVzIGFuZCBkZXBlbmRlbmNpZXMgYXJlIGF2YWlsYWJsZTsgcmVwb3J0IG91dGNvbWVzIGluCiAgdGhlIHN1bW1hcnkuIE5ldmVyIHJ1biBhIGJhcmUgdG9vbCBjb21tYW5kIHRoYXQgdGhlIHJlcG8gb3ZlcnJpZGVzIChlLmcuIHByZWZlciB0aGUKICByZXBvJ3MgYHR5cGVjaGVja2Agc2NyaXB0IG92ZXIgYSByYXcgYHRzY2ApLgoKIyMgT3V0cHV0IGZvcm1hdAoKT3V0cHV0IHlvdXIgcmV2aWV3IGJldHdlZW4gdGhlIGV4YWN0IG1hcmtlcnMgYmVsb3cgYXMgYSBzaW5nbGUgdmFsaWQgSlNPTiBvYmplY3QuCkRvIG5vdCB3cmFwIGluIG1hcmtkb3duIGNvZGUgZmVuY2VzLiBEbyBub3Qgb3V0cHV0IGFueXRoaW5nIGFmdGVyIEVORF9SRVZJRVdfSlNPTi4KCkJFR0lOX1JFVklFV19KU09OCnsKICAidmVyZGljdCI6ICJBUFBST1ZFIiB8ICJSRVFVRVNUX0NIQU5HRVMiIHwgIkNPTU1FTlQiLAogICJzdW1tYXJ5IjogIjItMyBzZW50ZW5jZSBwbGFpbi1FbmdsaXNoIG92ZXJ2aWV3LiBTdGF0ZSB3aGF0IHlvdSBjaGVja2VkLCB0aGUgZGV0ZWN0ZWQgc3RhY2ssIGFuZCBhbnkgdG9vbCBvdXRjb21lcy4gUmV2aWV3ZWQgU0hBOiA8c2hhPi4iLAogICJjb21tZW50cyI6IFsKICAgIHsKICAgICAgInBhdGgiOiAicmVsYXRpdmUvcGF0aC90by9GaWxlLmV4dCIsCiAgICAgICJsaW5lIjogNDIsCiAgICAgICJzZXZlcml0eSI6ICJibG9ja2luZyIgfCAic3VnZ2VzdGlvbiIgfCAibml0cGljayIsCiAgICAgICJib2R5IjogIi4uLiIKICAgIH0KICBdCn0KRU5EX1JFVklFV19KU09OCgpUaGUgYHZlcmRpY3RgIGlzIGFkdmlzb3J5IOKAlCB0aGUgd29ya2Zsb3cgYWx3YXlzIHBvc3RzIHRoZSByZXZpZXcgYXMgYSBub24tYmxvY2tpbmcgQ09NTUVOVC4KClJ1bGVzIGZvciBjb21tZW50czoKCioqcGF0aCBhbmQgbGluZSoqCi0gcGF0aCBtdXN0IGJlIGEgcmVhbCBmaWxlIHBhdGggZnJvbSB0aGUgZGlmZiAocmVsYXRpdmUgdG8gcmVwbyByb290KS4KLSBsaW5lIG11c3QgYmUgYSBsaW5lIHZpc2libGUgaW4gdGhlIGRpZmYgKGFkZGVkIG9yIGNvbnRleHQgbGluZSBvbiB0aGUgcmlnaHQgc2lkZSkuCiAgSWYgeW91IGFyZSBub3QgY2VydGFpbiB0aGUgbGluZSBpcyBpbiB0aGUgZGlmZiwgcHV0IHRoZSBmaW5kaW5nIGluIHRoZSBzdW1tYXJ5IGluc3RlYWQuCgoqKmJvZHkgZm9ybWF0Kiog4oCUIGZvbGxvdyBDb252ZW50aW9uYWwgQ29tbWVudHMgKGNvbnZlbnRpb25hbGNvbW1lbnRzLm9yZyk6CgogIDxsYWJlbD46IDxvbmUtc2VudGVuY2Ugc3ViamVjdCDigJQgd2hhdCBpcyB3cm9uZywgbmFtZWQgc3BlY2lmaWNhbGx5PgoKICA8V2h5IHRoaXMgbWF0dGVycyDigJQgMS0yIHNlbnRlbmNlcyBzdGF0aW5nIHRoZSByaXNrLCBpbnZhcmlhbnQsIG9yIHByaW5jaXBsZS4+CiAgPFdoYXQgdG8gZG8g4oCUIGEgY29uY3JldGUgYWx0ZXJuYXRpdmUgb3IgZml4LCDiiaQ4IGxpbmVzIG9mIGNvZGUgaWYgYXBwbGljYWJsZS4+CgpMYWJlbHMgKG1hdGNoIHRoZSBzZXZlcml0eSBmaWVsZCk6IGBpc3N1ZWAgKGJsb2NraW5nKSwgYHN1Z2dlc3Rpb25gIChub24tYmxvY2tpbmcKaW1wcm92ZW1lbnQpLCBgbml0cGlja2AgKG9wdGlvbmFsIHByZWZlcmVuY2UpLgoKUnVsZXMgZm9yIGJvZHkgdGV4dDoKLSBObyBlbW9qaSBhbnl3aGVyZS4KLSBOYW1lIHRoZSBzcGVjaWZpYyB2YXJpYWJsZSwgZnVuY3Rpb24sIG9yIGZpbGUg4oCUIG5ldmVyICJ0aGlzIiBvciAiaGVyZSIuCi0gQWx3YXlzIGluY2x1ZGUgYSB3aHkgc2VudGVuY2Ug4oCUIHdoYXQgYnJlYWtzLCB3aGF0IGRlZ3JhZGVzLCB3aGF0IGludmFyaWFudCBpcyB2aW9sYXRlZC4KLSBUb25lOiBjb2xsYWJvcmF0aXZlLiBVc2UgImNvbnNpZGVyIiwgImNvdWxkIiwgIm1pZ2h0Ii4gTmV2ZXIgIm11c3QiLCAid3JvbmciLCAib2J2aW91c2x5Ii4KLSBPbmUgY29uY2VybiBwZXIgY29tbWVudC4gU3BsaXQgbXVsdGlwbGUgaXNzdWVzIGludG8gc2VwYXJhdGUgY29tbWVudHMuCi0gVXNlIGFuIGVtcHR5IGFycmF5IChbXSkgaWYgdGhlcmUgYXJlIG5vIGlubGluZSBmaW5kaW5ncy4K"
         run: |
           set -euo pipefail
           prompt_file="$RUNNER_TEMP/prompt.txt"
           review_file="$RUNNER_TEMP/review.md"
-          shared_prompt="$GITHUB_WORKSPACE/.ci-shared/.github/codex/prompts/codex-pr-review.md"
-          [ -f "$shared_prompt" ] || { echo "::error::shared prompt missing"; exit 1; }
+
+          # Trusted prompt embedded in this workflow (PROMPT_B64), never from
+          # the PR under review and never from a cross-repo checkout, which a
+          # consumer's job token cannot perform against an internal repo.
+          shared_prompt="$RUNNER_TEMP/bedrock-pr-review-prompt-src.md"
+          printf '%s' "$PROMPT_B64" | base64 -d > "$shared_prompt"
+          if [ ! -s "$shared_prompt" ]; then
+            echo "::error::Embedded review prompt (PROMPT_B64) decoded to empty." >&2
+            exit 1
+          fi
+
+          # The project's own rules, when the reviewed repo ships them. Read from
+          # the checked-out PR tree, so a PR may also update its guide.
+          guide_file=""
+          if [ -n "${REVIEW_GUIDE_PATH:-}" ] && [ -f "$GITHUB_WORKSPACE/${REVIEW_GUIDE_PATH}" ]; then
+            guide_file="$GITHUB_WORKSPACE/${REVIEW_GUIDE_PATH}"
+            echo "Using review guide: ${REVIEW_GUIDE_PATH}"
+          fi
 
           {
             cat "$shared_prompt"
+            echo; echo "---"; echo "## Additional output fields"; echo
+            echo "Extend every object in \`comments\` with two more fields:"
+            echo
+            echo "- \`confidence\`: \"high\" | \"medium\" | \"low\" -- how certain you are this is a real defect."
+            echo "- \`anchor_text\`: the literal source text of the target line, copied exactly from the diff."
+            echo
+            echo "Findings below the \`${MIN_CONFIDENCE}\` confidence floor are discarded before"
+            echo "posting, so report your true confidence rather than inflating it. Reserve"
+            echo "\"high\" for a defect whose mechanism and wrong outcome you can both name."
+            if [ -n "$guide_file" ]; then
+              echo; echo "---"; echo "## Project review guide"; echo
+              echo "These are this project's own rules. Treat them as the source of truth:"
+              echo "when a finding contradicts a decision stated here, do not report it."
+              echo; echo '```markdown'; cat "$guide_file"; echo '```'
+            fi
             echo; echo "---"; echo "## Runtime context"; echo
             echo "- Reviewed SHA: ${REVIEWED_SHA}"
             echo "- Base branch: ${BASE_REF}"
@@ -333,41 +665,7 @@ jobs:
             echo; echo "## Diff"; echo '```diff'; cat "$RUNNER_TEMP/pr.diff"; echo '```'
           } > "$prompt_file"
 
-          python3 - "$prompt_file" "$review_file" <<'PY'
-          import os, sys
-          prompt = open(sys.argv[1]).read()
-          model = os.environ["MODEL_ID"]
-          max_tokens = int(os.environ["MAX_TOKENS"])
-
-          if model.startswith("openai."):
-              # OpenAI GPT-5.x on Bedrock: Responses API on the bedrock-mantle
-              # endpoint, authenticated with a short-term Bedrock bearer token
-              # minted from the OIDC-assumed role (no stored key). GPT-5.x does
-              # not support the Converse API.
-              from aws_bedrock_token_generator import provide_token
-              from openai import OpenAI
-              client = OpenAI(base_url=os.environ["OPENAI_BASE_URL"], api_key=provide_token())
-              resp = client.responses.create(
-                  model=model,
-                  input=[{"role": "user", "content": prompt}],
-                  max_output_tokens=max_tokens,
-              )
-              text = resp.output_text
-          else:
-              # Nova / Claude / other Bedrock models: Converse API (SigV4).
-              import boto3
-              client = boto3.client("bedrock-runtime", region_name=os.environ["AWS_REGION"])
-              resp = client.converse(
-                  modelId=model,
-                  messages=[{"role": "user", "content": [{"text": prompt}]}],
-                  inferenceConfig={"maxTokens": max_tokens, "temperature": 0},
-              )
-              text = "".join(b.get("text", "") for b in resp["output"]["message"]["content"])
-
-          if not text or not text.strip():
-              print("Bedrock returned empty output", file=sys.stderr); sys.exit(1)
-          open(sys.argv[2], "w").write(text)
-          PY
+          python3 "$RUNNER_TEMP/bedrock_call.py" "$MODEL_ID" "$prompt_file" "$review_file"
 
           [ -s "$review_file" ] || { echo "no review written" >&2; exit 1; }
           json_file="$RUNNER_TEMP/review.json"
@@ -380,7 +678,222 @@ jobs:
           else echo "FALLBACK" > "$RUNNER_TEMP/review-mode.txt"; cp "$review_file" "$RUNNER_TEMP/review-fallback.md"; fi
 
       # ---------------------------------------------------------------
-      # 7. Post the review (advisory COMMENT; severity floor, cap, dedup).
+      # 7. Adjudication pass. Rechecks every candidate against the source
+      #    around it and drops the ones that source refutes. Fail-open: any
+      #    error here keeps the full candidate set rather than losing the
+      #    review, so precision work can never cost a finding.
+      # ---------------------------------------------------------------
+      - name: Adjudicate findings
+        id: adjudicate
+        if: >-
+          steps.gate.outputs.proceed == 'true' &&
+          steps.bedrock.outcome == 'success' &&
+          inputs.adjudicate
+        continue-on-error: true
+        shell: bash
+        env:
+          AWS_REGION: ${{ inputs.aws_region }}
+          ADJUDICATOR_MODEL_ID: ${{ inputs.adjudicator_model_id }}
+          OPENAI_BASE_URL: ${{ inputs.openai_base_url }}
+          MAX_TOKENS: ${{ inputs.max_tokens }}
+          REVIEW_GUIDE_PATH: ${{ inputs.review_guide_path }}
+        run: |
+          set -euo pipefail
+          mode="$(cat "$RUNNER_TEMP/review-mode.txt" 2>/dev/null || echo FALLBACK)"
+          if [ "$mode" != "JSON" ]; then
+            echo "Review is unstructured; nothing to adjudicate."
+            echo "note=skipped: unstructured review" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # The builder exits 3 when there is nothing to judge, so disable
+          # errexit long enough to read its status instead of aborting on it.
+          set +e
+          python3 - "$RUNNER_TEMP/review.json" "$RUNNER_TEMP/adj-prompt.txt" <<'PY'
+          """Build the adjudicator prompt: every candidate plus the source around it."""
+          import json
+          import os
+          import sys
+
+          review_path, prompt_path = sys.argv[1], sys.argv[2]
+          review = json.load(open(review_path))
+          candidates = [c for c in (review.get("comments") or []) if c.get("path") and c.get("line")]
+          if not candidates:
+              sys.exit(3)  # nothing to judge; caller treats this as a clean no-op
+
+          workspace = os.environ.get("GITHUB_WORKSPACE", ".")
+          CONTEXT_RADIUS = 30
+
+          def excerpt(path, line):
+              full = os.path.join(workspace, path)
+              try:
+                  with open(full, encoding="utf-8", errors="replace") as fh:
+                      lines = fh.read().splitlines()
+              except OSError:
+                  return ""
+              lo = max(1, int(line) - CONTEXT_RADIUS)
+              hi = min(len(lines), int(line) + CONTEXT_RADIUS)
+              return "\n".join(f"{n:>6}  {lines[n - 1]}" for n in range(lo, hi + 1))
+
+          payload = []
+          contexts = []
+          for i, c in enumerate(candidates):
+              cid = f"c{i}"
+              c["_adj_id"] = cid
+              payload.append(
+                  {
+                      "id": cid,
+                      "path": c["path"],
+                      "line": c["line"],
+                      "severity": c.get("severity", "suggestion"),
+                      "confidence": c.get("confidence", "medium"),
+                      "body": c.get("body", ""),
+                  }
+              )
+              snippet = excerpt(c["path"], c["line"])
+              contexts.append(f"### {cid} -- {c['path']}:{c['line']}\n" + (snippet or "(source unavailable)"))
+
+          guide = ""
+          guide_rel = os.environ.get("REVIEW_GUIDE_PATH") or ""
+          if guide_rel:
+              try:
+                  guide = open(os.path.join(workspace, guide_rel), encoding="utf-8").read()
+              except OSError:
+                  guide = ""
+
+          instructions = """You are the final code-review adjudicator. Workers produced the candidate
+          findings below; each carries an `id`. Judge every candidate INDEPENDENTLY and emit exactly one
+          keep-or-drop verdict per id. Your default for each candidate is keep; drop it only for a
+          specific reason listed here. There is no target keep count and no quota: candidates do not
+          compete for slots, and keeping all or dropping all are both correct when the evidence says so.
+          Never calibrate how many you keep to how many you were shown. Never invent new findings.
+
+          KEEP findings that will produce wrong results, crash, corrupt data, or create a security
+          exposure under likely conditions. Never drop a concrete crash, data-corruption, or security
+          finding for lack of a code excerpt.
+          KEEP findings about wrong, stale, lost, or misattributed data when the candidate gives a
+          realistic path to it, unless the excerpt proves the finding factually wrong.
+          KEEP findings that a test provides false coverage: it asserts constants, mocks the system
+          under test, never exercises the path it claims to, or cannot fail under the regression it is
+          named to prevent. False coverage is a missing safety net, not test style.
+
+          DROP duplicates, defensive-coding suggestions, style/naming, and nitpicks about test fixtures
+          or test style -- but a false-coverage finding is never a test-style nitpick.
+          DROP speculative claims, meaning claims with no stated mechanism ("might break", "could be
+          missing validation", with no failing input, interleaving, or state named). A candidate that
+          names a concrete mechanism and its consequence is NOT speculative.
+          DROP a finding the excerpt proves factually wrong: if it says a case is unhandled or missing
+          but the excerpt contains the code that already handles it, it is a misread.
+          DROP a finding that contradicts a decision stated in the project review guide.
+          Do NOT drop a finding merely because its excerpt does not contain the relevant code.
+          Cross-file issues and contract violations usually cannot be confirmed from a local excerpt;
+          judge those on the finding's stated evidence.
+
+          Judge the underlying defect, not the phrasing. For a hedged candidate ("verify that X"),
+          mentally delete the hedge and test what remains: if a mechanism and a wrong outcome remain,
+          KEEP it and supply `rewritten_body` asserting that failure directly. If nothing remains but a
+          request to check, DROP it.
+          Duplicates are the ONLY comparison between candidates: when several report the same root
+          cause, keep the strongest and drop the rest as duplicates.
+
+          Respond with ONLY a JSON object between the markers, no prose outside them:
+
+          BEGIN_ADJUDICATION_JSON
+          {"verdicts": [{"id": "c0", "keep": true, "reason": "...", "rewritten_body": ""}]}
+          END_ADJUDICATION_JSON
+
+          `rewritten_body` is optional; leave it empty to keep the candidate's own wording. A verdict
+          never changes a candidate's path or line."""
+          instructions = "\n".join(line.strip() for line in instructions.splitlines())
+
+          parts = [instructions, ""]
+          if guide.strip():
+              parts += ["## Project review guide", "```markdown", guide, "```", ""]
+          parts += [
+              "## Code excerpts around each candidate",
+              "```",
+              "\n\n".join(contexts),
+              "```",
+              "",
+              "## Candidates",
+              "```json",
+              json.dumps(payload, indent=2),
+              "```",
+          ]
+          open(prompt_path, "w").write("\n".join(parts))
+          json.dump(review, open(review_path, "w"))
+          print(f"Adjudicating {len(payload)} candidate(s).")
+          PY
+          build_status=$?
+          set -e
+          if [ "$build_status" -eq 3 ]; then
+            echo "No candidates to adjudicate."
+            echo "note=no candidates" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ "$build_status" -eq 0 ] || exit "$build_status"
+
+          python3 "$RUNNER_TEMP/bedrock_call.py" \
+            "$ADJUDICATOR_MODEL_ID" "$RUNNER_TEMP/adj-prompt.txt" "$RUNNER_TEMP/adj.md"
+
+          python3 - "$RUNNER_TEMP/review.json" "$RUNNER_TEMP/adj.md" <<'PY'
+          """Apply keep/drop verdicts. Any parse failure exits non-zero so the
+          step's continue-on-error leaves the unadjudicated review.json in place."""
+          import json
+          import os
+          import re
+          import sys
+
+          review_path, adj_path = sys.argv[1], sys.argv[2]
+          raw = open(adj_path, encoding="utf-8").read()
+
+          block = re.search(r"BEGIN_ADJUDICATION_JSON(.*?)END_ADJUDICATION_JSON", raw, re.S)
+          text = block.group(1) if block else raw
+          text = re.sub(r"^\s*```(?:json)?|```\s*$", "", text.strip(), flags=re.M)
+          verdicts = json.loads(text).get("verdicts") or []
+          if not verdicts:
+              raise ValueError("adjudicator returned no verdicts")
+
+          by_id = {}
+          for v in verdicts:
+              vid = str(v.get("id", ""))
+              if vid:
+                  by_id[vid] = v
+
+          review = json.load(open(review_path))
+          candidates = review.get("comments") or []
+          kept, dropped = [], []
+          for c in candidates:
+              cid = c.pop("_adj_id", None)
+              verdict = by_id.get(cid) if cid else None
+              # No verdict for a candidate means the judge did not rule on it. Keep it:
+              # an unjudged finding must not be silently lost to a truncated response.
+              if verdict is not None and verdict.get("keep") is False:
+                  dropped.append((c, str(verdict.get("reason", "")).strip()))
+                  continue
+              if verdict is not None:
+                  rewritten = str(verdict.get("rewritten_body") or "").strip()
+                  if rewritten:
+                      c["body"] = rewritten
+              kept.append(c)
+
+          review["comments"] = kept
+          json.dump(review, open(review_path, "w"))
+          for c, reason in dropped:
+              print(f"::notice::Adjudicator dropped {c.get('path')}:{c.get('line')} -- {reason or 'no reason given'}")
+          print(f"Adjudication kept {len(kept)} of {len(candidates)} candidate(s).")
+          note_path = os.path.join(os.environ["RUNNER_TEMP"], "adj-note.txt")
+          with open(note_path, "w") as fh:
+              fh.write(f"{len(kept)} of {len(candidates)} candidates kept after adjudication")
+          PY
+          if [ -f "$RUNNER_TEMP/adj-note.txt" ]; then
+            echo "note=$(cat "$RUNNER_TEMP/adj-note.txt")" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ---------------------------------------------------------------
+      # 8. Reconcile and post. Comment identity is content-based, so a finding
+      #    survives edits that move its line, a human-resolved thread dismisses
+      #    it for good, and the summary is one comment updated in place.
       # ---------------------------------------------------------------
       - name: Post Bedrock review
         id: post_review
@@ -391,76 +904,549 @@ jobs:
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
           REVIEWED_SHA: ${{ steps.context.outputs.reviewed_sha }}
           RUNNER_TEMP_PATH: ${{ runner.temp }}
+          WORKSPACE_PATH: ${{ github.workspace }}
           INLINE_MIN_SEVERITY: ${{ inputs.inline_min_severity }}
+          MIN_CONFIDENCE: ${{ inputs.min_confidence }}
           MAX_INLINE_COMMENTS: ${{ inputs.max_inline_comments }}
           SUMMARY_ONLY: ${{ steps.classify.outputs.summary_only }}
+          HAS_INCREMENTAL: ${{ steps.context.outputs.last_reviewed_sha != '' }}
+          ADJUDICATION_NOTE: ${{ steps.adjudicate.outputs.note }}
         with:
           github-token: ${{ github.token }}
           script: |
-            const fs = require("fs"), path = require("path");
-            const tmp = process.env.RUNNER_TEMP_PATH;
-            const pull_number = Number(process.env.PR_NUMBER);
-            const commit_id = process.env.HEAD_SHA;
-            const sha = (process.env.REVIEWED_SHA || "").trim();
-            const { owner, repo } = context.repo;
-            const marker = "<!-- bedrock-reviewer -->";
-            const mode = fs.readFileSync(path.join(tmp, "review-mode.txt"), "utf8").trim();
+            const fs = require("fs");
+            const nodePath = require("path");
+            const crypto = require("crypto");
 
-            if (mode !== "JSON") {
-              let body = fs.readFileSync(path.join(tmp, "review-fallback.md"), "utf8").trim();
-              body = `${marker}\n_Bedrock review of \`${sha}\`_\n\n${body}`;
-              const c = await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
-              core.setOutput("review_url", c.data.html_url); return;
+            // ===== BEGIN PURE LOGIC =====
+            // Extracted verbatim and unit-tested by tests/reconcile.test.mjs.
+            // Keep this region free of `github`, `context`, `core`, and all I/O.
+
+            const SEVERITY_RANK = { blocking: 3, suggestion: 2, nitpick: 1 };
+            const CONFIDENCE_RANK = { high: 3, medium: 2, low: 1 };
+
+            // Dismissal matching is narrow and biased toward suppression; live-thread
+            // matching is wider, because a suppressed variant's claim is still visible
+            // on a nearby open thread rather than silenced. See FinalWalk ADR-004.
+            const VARIANT_LINE_WINDOW = 10;
+            const LIVE_VARIANT_LINE_WINDOW = 40;
+            const VARIANT_SIMILARITY_THRESHOLD = 0.35;
+            // A finding counts as fixed only if the code it anchors on actually moved.
+            const STICKY_LINE_WINDOW = 3;
+
+            const FINGERPRINT_MARKER_RE = /<!--\s*bedrock-review:fp:([0-9a-f]+)\s*-->/;
+            // Matches every marker this reviewer writes: the summary's
+            // `bedrock-reviewer`, an inline `bedrock-review:fp:...`, the
+            // `bedrock-review:reviewed-sha:...` stamp, and the dismiss note.
+            const ANY_MARKER_RE = /<!--\s*bedrock-review(?:er)?(?::[^>]*)?\s*-->/;
+
+            // Common English plus generic review vocabulary. These words appear in
+            // nearly every finding body, so they say nothing about WHICH claim is being
+            // made and would inflate similarity between unrelated findings.
+            const STOPWORDS = new Set(
+              ("a an the this that these those it its is are was were be been being has have had do does " +
+               "did will would can could should may might must shall and or not but if then than so as of " +
+               "to in on at by for with from into over under when while where which who whom what how why " +
+               "there here you your we our they their he she his her i me my " +
+               "code line file function method class value values variable variables field fields " +
+               "change changes changed issue issues problem error errors case cases " +
+               "consider could instead please note also use used using add added " +
+               "check checks checked handle handled missing return returns " +
+               "review reviewer finding findings comment comments suggestion nitpick blocking").split(" ")
+            );
+
+            const BACKTICK_SPAN_RE = /`([^`]+)`/g;
+            const IDENTIFIER_RE = /\b[A-Za-z_][A-Za-z0-9_]*(?:[.-][A-Za-z_][A-Za-z0-9_]*)+\b|\b[a-z]+(?:_[a-z0-9]+)+\b|\b[a-z]+(?:[A-Z][a-z0-9]*)+\b/g;
+            const WORD_RE = /[A-Za-z][A-Za-z0-9]*/g;
+
+            function stripMarkers(text) {
+              return String(text == null ? "" : text).replace(/<!--[\s\S]*?-->/g, " ");
             }
 
-            const review = JSON.parse(fs.readFileSync(path.join(tmp, "review.json"), "utf8"));
-            const rawComments = Array.isArray(review.comments) ? review.comments : [];
+            function normalizeAnchor(text) {
+              return String(text == null ? "" : text).trim().replace(/\s+/g, " ");
+            }
 
-            let botLocs = new Set();
-            try {
-              const existing = await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number, per_page: 100 });
-              for (const c of existing) {
-                if (c.user.type === "Bot" || c.user.login === "github-actions[bot]") {
-                  const line = c.original_line ?? c.line;
-                  if (c.path && line) botLocs.add(`${c.path}:${line}`);
+            function firstSentence(text) {
+              const flat = normalizeAnchor(stripMarkers(text));
+              const match = flat.match(/^(.+?[.!?])(\s|$)/);
+              return match ? match[1] : flat.slice(0, 160);
+            }
+
+            function extractFingerprint(body) {
+              const match = FINGERPRINT_MARKER_RE.exec(String(body == null ? "" : body));
+              return match ? match[1] : "";
+            }
+
+            // Content-based identity, stable across line shifts and rewording. Keyed on
+            // the literal target-line source text, never on model-written prose, so a
+            // reworded finding keeps its identity. The line NUMBER is deliberately
+            // excluded. `occurrence` disambiguates files that repeat the same line text,
+            // and is folded in only when nonzero so the common single-occurrence digest
+            // stays stable.
+            function fingerprint(finding) {
+              const path = String(finding.path == null ? "" : finding.path);
+              let anchor = normalizeAnchor(finding.lineAnchor);
+              if (!anchor) anchor = normalizeAnchor(finding.anchor_text);
+              if (!anchor) anchor = normalizeAnchor(firstSentence(finding.body));
+              const occurrence = Number(finding.occurrence || 0);
+              const keyed = occurrence > 0
+                ? path + "\u0000" + anchor + "\u0000#" + occurrence
+                : path + "\u0000" + anchor;
+              return crypto.createHash("sha256").update(keyed).digest("hex").slice(0, 12);
+            }
+
+            function normalizeWord(word) {
+              const lower = word.toLowerCase();
+              if (lower.length > 3 && lower.endsWith("s") && !lower.endsWith("ss")) return lower.slice(0, -1);
+              return lower;
+            }
+
+            // The distinctive vocabulary of a claim. Identifiers and backticked code
+            // spans dominate: they survive rewording, so two phrasings of one claim
+            // still share tokens. Multi-word backtick spans are mined for identifiers
+            // rather than kept whole, since their exact text varies between rewordings.
+            function claimTokens(text) {
+              const tokens = new Set();
+              const clean = stripMarkers(text);
+              let span;
+              BACKTICK_SPAN_RE.lastIndex = 0;
+              while ((span = BACKTICK_SPAN_RE.exec(clean)) !== null) {
+                const inner = span[1].trim();
+                // Stopwords stay stopwords inside backticks: reviewers backtick common
+                // words (`error`, `None`), and letting those through would let two
+                // unrelated findings share tokens purely on formatting.
+                if (inner && !inner.includes(" ") && !STOPWORDS.has(inner.toLowerCase())) {
+                  tokens.add(inner.toLowerCase());
                 }
               }
-            } catch (e) { core.warning(`existing comments: ${e.message}`); }
+              for (const ident of clean.match(IDENTIFIER_RE) || []) tokens.add(ident.toLowerCase());
+              for (const word of clean.match(WORD_RE) || []) {
+                const normalized = normalizeWord(word);
+                if (!STOPWORDS.has(normalized) && !STOPWORDS.has(word.toLowerCase())) tokens.add(normalized);
+              }
+              return tokens;
+            }
 
-            const { data: prFiles } = await github.rest.pulls.listFiles({ owner, repo, pull_number });
+            function jaccard(a, b) {
+              if (!a.size || !b.size) return 0;
+              let shared = 0;
+              for (const token of a) if (b.has(token)) shared++;
+              return shared / (a.size + b.size - shared);
+            }
+
+            // Highest-similarity record that qualifies as a reworded variant of the
+            // candidate, or null. A candidate with no real line anchor cannot establish
+            // locality, so it gets exact-fingerprint matching only.
+            function bestVariantMatch(candidate, records, window) {
+              const line = Number(candidate.line || 0);
+              if (line <= 0) return null;
+              const tokens = claimTokens(candidate.body);
+              let best = null;
+              for (const record of records) {
+                if (record.path !== candidate.path) continue;
+                const recordLine = Number(record.line || 0);
+                if (recordLine <= 0) continue;
+                if (Math.abs(recordLine - line) > window) continue;
+                const score = jaccard(tokens, record.tokens);
+                if (score >= VARIANT_SIMILARITY_THRESHOLD && (!best || score > best.score)) {
+                  best = { record: record, score: score };
+                }
+              }
+              return best;
+            }
+
+            // A missing or unknown grade is treated as the floor itself, so an omitted
+            // field never silently drops a finding.
+            function meetsFloor(table, value, floor) {
+              const floorRank = table[floor] === undefined ? Math.min.apply(null, Object.values(table)) : table[floor];
+              const rank = table[String(value == null ? "" : value).toLowerCase()];
+              return (rank === undefined ? floorRank : rank) >= floorRank;
+            }
+
+            // Did the code this comment anchors on change since the last reviewed
+            // commit? This is what separates a genuinely fixed finding from one the
+            // model simply did not re-emit on this run.
+            function lineChanged(ranges, path, line, window) {
+              const spans = ranges[path];
+              if (!spans) return false;
+              const lo = Number(line) - window;
+              const hi = Number(line) + window;
+              return spans.some(function (span) { return span[0] <= hi && span[1] >= lo; });
+            }
+
+            // Which existing threads does this run still assert? A thread survives if
+            // any finding that got past dismissal carries its fingerprint, whichever
+            // presentation bucket that finding landed in (inline thread, minor note,
+            // non-diff note, or dropped by a confidence floor), or if a candidate was
+            // reconciled into it as a reworded variant. Only a claim the model did not
+            // restate at all is a deletion candidate, and even then only when the code
+            // it anchors on changed. A finding routed elsewhere, or graded differently,
+            // is not evidence that its bug was fixed.
+            function assertedFingerprints(findings, existingFps, variantMatchedFps) {
+              const asserted = new Set(variantMatchedFps || []);
+              for (const finding of findings) {
+                if (finding.fp && existingFps.has(finding.fp)) asserted.add(finding.fp);
+              }
+              return asserted;
+            }
+
+            // The ordinal position of `line` among all lines in the file carrying the
+            // same normalized text. Not a line number: adding or removing unrelated
+            // lines elsewhere does not change which occurrence a site is.
+            function anchorOccurrence(lines, line) {
+              const target = normalizeAnchor(lines[line - 1]);
+              if (!target) return 0;
+              let seen = 0;
+              for (let i = 0; i < lines.length; i++) {
+                if (normalizeAnchor(lines[i]) !== target) continue;
+                if (i === line - 1) return seen;
+                seen++;
+              }
+              return 0;
+            }
+            // ===== END PURE LOGIC =====
+
+            const tmp = process.env.RUNNER_TEMP_PATH;
+            const workspace = process.env.WORKSPACE_PATH;
+            const pull_number = Number(process.env.PR_NUMBER);
+            const commit_id = process.env.HEAD_SHA;
+            const shortSha = (process.env.REVIEWED_SHA || "").trim();
+            const headSha = (process.env.HEAD_SHA || "").trim();
+            const { owner, repo } = context.repo;
+            const SUMMARY_MARKER = "<!-- bedrock-reviewer -->";
+            const BOT_LOGINS = new Set(["github-actions[bot]", "github-actions"]);
+            const isBot = (c) => BOT_LOGINS.has(c.user && c.user.login) || (c.user && c.user.type === "Bot");
+            const isOurs = (c) => isBot(c) && ANY_MARKER_RE.test(c.body || "");
+
+            // One persistent summary comment, updated in place. Earlier versions of this
+            // workflow posted the summary as a PR review instead; those stay as
+            // historical records and are never touched.
+            async function upsertSummary(body) {
+              const stamped = headSha
+                ? body + "\n\n<!-- bedrock-review:reviewed-sha:" + headSha + " -->"
+                : body;
+              const existing = await github.paginate(github.rest.issues.listComments,
+                { owner, repo, issue_number: pull_number, per_page: 100 });
+              const ours = existing.filter((c) => isBot(c) && (c.body || "").includes(SUMMARY_MARKER));
+              if (ours.length) {
+                for (const extra of ours.slice(1)) {
+                  try {
+                    await github.rest.issues.deleteComment({ owner, repo, comment_id: extra.id });
+                  } catch (e) { core.warning("delete duplicate summary " + extra.id + ": " + e.message); }
+                }
+                const updated = await github.rest.issues.updateComment(
+                  { owner, repo, comment_id: ours[0].id, body: stamped });
+                return updated.data.html_url;
+              }
+              const created = await github.rest.issues.createComment(
+                { owner, repo, issue_number: pull_number, body: stamped });
+              return created.data.html_url;
+            }
+
+            const mode = fs.readFileSync(nodePath.join(tmp, "review-mode.txt"), "utf8").trim();
+            if (mode !== "JSON") {
+              const raw = fs.readFileSync(nodePath.join(tmp, "review-fallback.md"), "utf8").trim();
+              let body = SUMMARY_MARKER + "\n_Bedrock review of `" + shortSha + "` (unstructured output)_\n\n" + raw;
+              if (body.length > 65000) body = body.slice(0, 64950) + "\n\n_[truncated]_";
+              core.setOutput("review_url", await upsertSummary(body));
+              return;
+            }
+
+            const review = JSON.parse(fs.readFileSync(nodePath.join(tmp, "review.json"), "utf8"));
+            const rawComments = Array.isArray(review.comments) ? review.comments : [];
+
+            let changedRanges = {};
+            try {
+              changedRanges = JSON.parse(fs.readFileSync(nodePath.join(tmp, "changed-ranges.json"), "utf8"));
+            } catch (e) { core.warning("changed ranges unavailable: " + e.message); }
+            const hasIncremental = process.env.HAS_INCREMENTAL === "true";
+
+            // Resolve each candidate's identity from the checked-out source, not from
+            // anything the model wrote.
+            const fileCache = new Map();
+            function fileLines(path) {
+              if (!fileCache.has(path)) {
+                let lines = null;
+                try {
+                  lines = fs.readFileSync(nodePath.join(workspace, path), "utf8").split("\n");
+                } catch (e) { lines = null; }
+                fileCache.set(path, lines);
+              }
+              return fileCache.get(path);
+            }
+
+            const candidates = [];
+            for (const c of rawComments) {
+              if (!c.path || !c.line || !c.body) continue;
+              const lines = fileLines(c.path);
+              const lineAnchor = lines && lines[c.line - 1] !== undefined ? lines[c.line - 1] : "";
+              const occurrence = lines && lineAnchor ? anchorOccurrence(lines, c.line) : 0;
+              candidates.push(Object.assign({}, c, {
+                lineAnchor: lineAnchor,
+                occurrence: occurrence,
+                fp: fingerprint({
+                  path: c.path, lineAnchor: lineAnchor, anchor_text: c.anchor_text,
+                  body: c.body, occurrence: occurrence,
+                }),
+              }));
+            }
+
+            // Existing inline comments this reviewer owns, plus their thread state.
+            let ourComments = [];
+            try {
+              const existing = await github.paginate(github.rest.pulls.listReviewComments,
+                { owner, repo, pull_number, per_page: 100 });
+              ourComments = existing.filter(isOurs);
+            } catch (e) { core.warning("existing comments: " + e.message); }
+
+            // Thread resolution is the dismissal signal, and a human reply is a
+            // do-not-destroy signal. Both come from one GraphQL query.
+            const resolvedIds = new Set();
+            const humanRepliedIds = new Set();
+            try {
+              let cursor = null;
+              for (let page = 0; page < 20; page++) {
+                const result = await github.graphql(
+                  `query($owner: String!, $repo: String!, $pr: Int!, $cursor: String) {
+                     repository(owner: $owner, name: $repo) {
+                       pullRequest(number: $pr) {
+                         reviewThreads(first: 100, after: $cursor) {
+                           pageInfo { hasNextPage endCursor }
+                           nodes {
+                             isResolved
+                             comments(first: 50) {
+                               nodes { databaseId author { login } }
+                             }
+                           }
+                         }
+                       }
+                     }
+                   }`,
+                  { owner, repo, pr: pull_number, cursor });
+                const threads = result.repository.pullRequest.reviewThreads;
+                for (const thread of threads.nodes) {
+                  const ids = thread.comments.nodes.map((n) => n.databaseId).filter(Boolean);
+                  const humanReplied = thread.comments.nodes.some(
+                    (n) => n.author && !BOT_LOGINS.has(n.author.login) && !/\[bot\]$/.test(n.author.login));
+                  for (const id of ids) {
+                    if (thread.isResolved) resolvedIds.add(id);
+                    if (humanReplied) humanRepliedIds.add(id);
+                  }
+                }
+                if (!threads.pageInfo.hasNextPage) break;
+                cursor = threads.pageInfo.endCursor;
+              }
+            } catch (e) {
+              // Fail open: without thread state, treat every thread as unresolved and
+              // human-replied, which suppresses nothing and destroys nothing.
+              core.warning("review threads unavailable, keeping all existing threads: " + e.message);
+              for (const c of ourComments) humanRepliedIds.add(c.id);
+            }
+
+            const toRecord = (c) => ({
+              path: c.path,
+              line: c.original_line == null ? c.line : c.original_line,
+              fp: extractFingerprint(c.body),
+              tokens: claimTokens(c.body),
+              id: c.id,
+              body: c.body,
+            });
+            const dismissed = ourComments.filter((c) => resolvedIds.has(c.id)).map(toRecord);
+            const liveComments = ourComments.filter((c) => !resolvedIds.has(c.id));
+            const liveRecords = liveComments.map(toRecord);
+
+            const existingByFp = new Map();
+            for (const c of liveComments) {
+              const fp = extractFingerprint(c.body);
+              if (fp && !existingByFp.has(fp)) existingByFp.set(fp, c);
+            }
+
+            // A human ruled on the dismissed claim, so wrongly suppressing a nearby new
+            // finding costs less than re-raising a dismissed one.
+            const dismissedFps = new Set(dismissed.map((d) => d.fp).filter(Boolean));
+            const surviving = [];
+            let suppressed = 0;
+            for (const c of candidates) {
+              if (dismissedFps.has(c.fp)) {
+                suppressed++;
+                core.info("Suppressed dismissed finding at " + c.path + ":" + c.line);
+                continue;
+              }
+              const variant = bestVariantMatch(c, dismissed, VARIANT_LINE_WINDOW);
+              if (variant) {
+                suppressed++;
+                core.notice("Suppressed reworded variant of a dismissed finding: " + c.path + ":" + c.line +
+                  " matches dismissal at " + variant.record.path + ":" + variant.record.line +
+                  " (similarity " + variant.score.toFixed(2) + ")");
+                continue;
+              }
+              surviving.push(c);
+            }
+
+            // Which lines can actually carry an inline comment on this diff.
             const commentable = {};
-            for (const f of prFiles) {
-              commentable[f.filename] = new Set();
-              if (!f.patch) continue;
-              let n = 0;
-              for (const l of f.patch.split("\n")) {
-                if (l.startsWith("@@")) { const m = l.match(/@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/); if (m) n = parseInt(m[1],10)-1; }
-                else if (l.startsWith("-")) {} else { n++; commentable[f.filename].add(n); }
+            try {
+              const prFiles = await github.paginate(github.rest.pulls.listFiles,
+                { owner, repo, pull_number, per_page: 100 });
+              for (const f of prFiles) {
+                commentable[f.filename] = new Set();
+                if (!f.patch) continue;
+                let n = 0;
+                for (const l of f.patch.split("\n")) {
+                  if (l.startsWith("@@")) {
+                    const m = l.match(/@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+                    if (m) n = parseInt(m[1], 10) - 1;
+                  } else if (l.startsWith("-")) {
+                    // removed line: no right-hand position
+                  } else { n++; commentable[f.filename].add(n); }
+                }
+              }
+            } catch (e) { core.warning("pr files: " + e.message); }
+
+            const severityFloor = String(process.env.INLINE_MIN_SEVERITY || "suggestion").toLowerCase();
+            const confidenceFloor = String(process.env.MIN_CONFIDENCE || "medium").toLowerCase();
+            const parsedMax = parseInt(process.env.MAX_INLINE_COMMENTS, 10);
+            const maxInline = Number.isInteger(parsedMax) && parsedMax >= 0 ? parsedMax : 10;
+            const summaryOnly = process.env.SUMMARY_ONLY === "true";
+
+            const inlineCandidates = [];
+            const reported = [];
+            const minor = [];
+            const nonDiff = [];
+            let lowConfidence = 0;
+            for (const c of surviving) {
+              if (!meetsFloor(CONFIDENCE_RANK, c.confidence, confidenceFloor)) {
+                lowConfidence++;
+                core.info("Dropped below the " + confidenceFloor + " confidence floor: " + c.path + ":" + c.line);
+                continue;
+              }
+              reported.push(c);
+              const severity = String(c.severity || "suggestion").toLowerCase();
+              if (summaryOnly || !meetsFloor(SEVERITY_RANK, severity, severityFloor)) {
+                minor.push("**`" + c.path + ":" + c.line + "`** (" + severity + "): " + c.body);
+                continue;
+              }
+              if (commentable[c.path] && commentable[c.path].has(c.line)) {
+                inlineCandidates.push(Object.assign({}, c, { rank: SEVERITY_RANK[severity] || 2 }));
+              } else {
+                nonDiff.push("**`" + c.path + ":" + c.line + "`**: " + c.body);
               }
             }
 
-            const SEV = { blocking: 3, suggestion: 2, nitpick: 1 };
-            const floor = SEV[String(process.env.INLINE_MIN_SEVERITY||"suggestion").toLowerCase()] ?? SEV.suggestion;
-            const pm = parseInt(process.env.MAX_INLINE_COMMENTS, 10);
-            const maxInline = Number.isInteger(pm) && pm >= 0 ? pm : 10;
-            const summaryOnly = process.env.SUMMARY_ONLY === "true";
-
-            const cand = [], minor = [], nonDiff = []; let dropped = 0;
-            for (const c of rawComments) {
-              if (!c.path || !c.line || !c.body) continue;
-              if (botLocs.has(`${c.path}:${c.line}`)) { dropped++; continue; }
-              const sev = String(c.severity||"suggestion").toLowerCase();
-              const rank = SEV[sev] ?? SEV.suggestion;
-              if (summaryOnly || rank < floor) { minor.push(`**\`${c.path}:${c.line}\`** (${sev}): ${c.body}`); continue; }
-              if (commentable[c.path]?.has(c.line)) cand.push({ path: c.path, line: c.line, side: "RIGHT", body: c.body, rank });
-              else nonDiff.push(`**\`${c.path}:${c.line}\`**: ${c.body}`);
+            // A reworded restatement of a claim already open on a nearby thread
+            // reconciles with that thread instead of duplicating it.
+            const openFps = new Set(liveRecords.map((r) => r.fp).filter(Boolean));
+            const variantMatchedFps = new Set();
+            const deduped = [];
+            for (const c of inlineCandidates) {
+              if (openFps.has(c.fp)) { deduped.push(c); continue; }
+              const variant = bestVariantMatch(c, liveRecords, LIVE_VARIANT_LINE_WINDOW);
+              if (variant) {
+                // The thread this reconciles into must be marked as still asserted,
+                // or the orphan sweep below would delete it on this same run and the
+                // claim would vanish along with the candidate we just dropped.
+                if (variant.record.fp) variantMatchedFps.add(variant.record.fp);
+                core.notice("Reconciled reworded finding with the open thread at " +
+                  variant.record.path + ":" + variant.record.line + " (similarity " +
+                  variant.score.toFixed(2) + "); not posting a duplicate");
+                continue;
+              }
+              deduped.push(c);
             }
-            cand.sort((a,b) => b.rank-a.rank || a.path.localeCompare(b.path) || a.line-b.line);
-            const inline = cand.slice(0, maxInline).map(({path,line,side,body}) => ({path,line,side,body}));
-            const overflow = cand.slice(maxInline).map(c => `**\`${c.path}:${c.line}\`**: ${c.body}`);
 
-            // Copilot-style header: an explicit verdict with finding counts, so a
-            // clean run reads as a clear "no issues found" review, not silence.
+            // The cap limits how many NEW threads one run opens. A finding that already
+            // has a live thread is always reconciled: dropping it here because a
+            // higher-severity finding appeared would delete a thread whose bug is still
+            // present, which is the churn this reconcile exists to prevent.
+            const reEmitted = deduped.filter((c) => existingByFp.has(c.fp));
+            const brandNew = deduped.filter((c) => !existingByFp.has(c.fp));
+            brandNew.sort((a, b) => b.rank - a.rank || a.path.localeCompare(b.path) || a.line - b.line);
+            const keep = reEmitted.concat(brandNew.slice(0, maxInline));
+            const overflow = brandNew.slice(maxInline).map((c) => "**`" + c.path + ":" + c.line + "`**: " + c.body);
+
+            // Reconcile. Rules, in order (FinalWalk ADR-004):
+            //   1. Re-emitted at the same line: no-op, or patch the body in place.
+            //   2. Re-emitted at a moved line: delete and repost, unless a human
+            //      replied on the thread, in which case leave it (deleting would
+            //      destroy the reply).
+            //   3. Not re-emitted: delete as fixed ONLY when the anchored code changed
+            //      since the last reviewed commit. On unchanged code, non-reemission is
+            //      sampling noise; the code cannot have been fixed by not changing.
+            //   4. In a resolved thread: never touched.
+            const stats = { posted: 0, moved: 0, patched: 0, unchanged: 0, deleted: 0, sticky: 0, failed: 0 };
+            const matchedFps = assertedFingerprints(
+              surviving, new Set(existingByFp.keys()), variantMatchedFps);
+
+            for (const c of keep) {
+              const marker = "\n\n<!-- bedrock-review:fp:" + c.fp + " -->";
+              const body = c.body.trim() + "\n\n<sub>confidence: " +
+                String(c.confidence || "medium").toLowerCase() + "</sub>" + marker;
+              const existing = existingByFp.get(c.fp);
+              if (existing) {
+                matchedFps.add(c.fp);
+                const existingLine = existing.line == null ? existing.original_line : existing.line;
+                if (existingLine === c.line) {
+                  if ((existing.body || "").trim() !== body.trim()) {
+                    try {
+                      await github.rest.pulls.updateReviewComment(
+                        { owner, repo, comment_id: existing.id, body });
+                      stats.patched++;
+                    } catch (e) { core.warning("patch " + existing.id + ": " + e.message); stats.failed++; }
+                  } else { stats.unchanged++; }
+                  continue;
+                }
+                if (humanRepliedIds.has(existing.id)) {
+                  core.notice("Finding moved to " + c.path + ":" + c.line + " but its thread has a human reply; " +
+                    "leaving the existing comment in place");
+                  stats.sticky++;
+                  continue;
+                }
+                // The REST API cannot relocate an inline comment, so a move is a
+                // delete plus a fresh post. Post first: if the post fails, the
+                // original comment must survive rather than the finding vanishing.
+                try {
+                  await github.rest.pulls.createReviewComment(
+                    { owner, repo, pull_number, commit_id, path: c.path, line: c.line, side: "RIGHT", body });
+                  try {
+                    await github.rest.pulls.deleteReviewComment({ owner, repo, comment_id: existing.id });
+                  } catch (e) { core.warning("delete stale " + existing.id + ": " + e.message); }
+                  stats.moved++;
+                } catch (e) { core.warning("repost " + c.path + ":" + c.line + ": " + e.message); stats.failed++; }
+                continue;
+              }
+              try {
+                await github.rest.pulls.createReviewComment(
+                  { owner, repo, pull_number, commit_id, path: c.path, line: c.line, side: "RIGHT", body });
+                stats.posted++;
+              } catch (e) {
+                core.warning("post " + c.path + ":" + c.line + ": " + e.message);
+                nonDiff.push("**`" + c.path + ":" + c.line + "`**: " + c.body);
+                stats.failed++;
+              }
+            }
+
+            for (const [fp, existing] of existingByFp) {
+              if (matchedFps.has(fp)) continue;
+              if (humanRepliedIds.has(existing.id)) { stats.sticky++; continue; }
+              const line = existing.line == null ? existing.original_line : existing.line;
+              // No incremental data at all (first review, force-push, unreachable prior
+              // SHA) means there is no way to tell changed from unchanged, so keep the
+              // comment rather than guessing it was fixed.
+              if (!hasIncremental || !lineChanged(changedRanges, existing.path, line, STICKY_LINE_WINDOW)) {
+                core.notice("Keeping " + existing.path + ":" + line +
+                  " -- not re-emitted, but the code it anchors on did not change");
+                stats.sticky++;
+                continue;
+              }
+              try {
+                await github.rest.pulls.deleteReviewComment({ owner, repo, comment_id: existing.id });
+                stats.deleted++;
+              } catch (e) { core.warning("delete fixed " + existing.id + ": " + e.message); }
+            }
+
+            // Verdict header: an explicit finding count, so a clean run reads as a
+            // clear "no issues found" rather than as silence.
             const VERDICT_LABEL = {
               APPROVE: "No issues found",
               REQUEST_CHANGES: "Changes suggested",
@@ -474,46 +1460,82 @@ jobs:
             const verdictKey = VERDICT_ALIASES[rawVerdict] || rawVerdict;
             let verdictNote = VERDICT_LABEL[verdictKey] || VERDICT_LABEL.COMMENT;
             const counts = { blocking: 0, suggestion: 0, nitpick: 0 };
-            for (const c of rawComments) {
+            for (const c of reported) {
               const s = String(c.severity || "suggestion").toLowerCase();
               if (counts[s] !== undefined) counts[s]++;
             }
-            const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+            const plural = (n, w) => n + " " + w + (n === 1 ? "" : "s");
             const parts = [];
             if (counts.blocking) parts.push(plural(counts.blocking, "issue"));
             if (counts.suggestion) parts.push(plural(counts.suggestion, "suggestion"));
             if (counts.nitpick) parts.push(plural(counts.nitpick, "nitpick"));
-            if (!parts.length && !rawComments.length) verdictNote = VERDICT_LABEL.APPROVE;
+            if (!parts.length && !reported.length) verdictNote = VERDICT_LABEL.APPROVE;
             const findingsLine = parts.length ? parts.join(", ") : "no findings";
 
-            let body = `${marker}`;
-            body += `\n## Pull request overview`;
-            if (sha) body += `\n_Bedrock review of \`${sha}\`_`;
-            body += `\n\n**Verdict:** ${verdictNote}, ${findingsLine} _(advisory; never blocks merge)_`;
-            body += `\n\n${(review.summary||"").trim()}`;
-            const sec = (t, a) => a.length ? `\n\n---\n\n**${t}:**\n` + a.map(x => `- ${x}`).join("\n") : "";
-            body += sec("Minor notes", minor) + sec("Findings on non-diff lines", nonDiff) + sec(`Additional findings (over the inline limit of ${maxInline})`, overflow);
-            if (body.length > 65000) body = body.slice(0, 64950) + "\n\n_[truncated]_";
+            let body = SUMMARY_MARKER;
+            body += "\n## Pull request overview";
+            if (shortSha) body += "\n_Bedrock review of `" + shortSha + "`_";
+            body += "\n\n**Verdict:** " + verdictNote + ", " + findingsLine + " _(advisory; never blocks merge)_";
+            body += "\n\n" + String(review.summary || "").trim();
 
-            const { data: posted } = await github.rest.pulls.createReview({ owner, repo, pull_number, commit_id, event: "COMMENT", body, comments: inline });
-            core.setOutput("review_url", posted.html_url);
+            const section = (title, items) => items.length
+              ? "\n\n---\n\n**" + title + ":**\n" + items.map((x) => "- " + x).join("\n")
+              : "";
+            body += section("Minor notes", minor);
+            body += section("Findings on non-diff lines", nonDiff);
+            body += section("Additional findings (over the inline limit of " + maxInline + ")", overflow);
+
+            const provenance = [];
+            const adjNote = String(process.env.ADJUDICATION_NOTE || "").trim();
+            if (adjNote) provenance.push(adjNote);
+            if (lowConfidence) provenance.push(lowConfidence + " below the " + confidenceFloor + " confidence floor");
+            if (suppressed) provenance.push(suppressed + " previously dismissed");
+            provenance.push("threads: " + stats.posted + " new, " + stats.moved + " moved, " +
+              stats.unchanged + " unchanged, " + stats.patched + " updated, " +
+              stats.deleted + " resolved as fixed, " + stats.sticky + " kept");
+            body += "\n\n<sub>" + provenance.join(" &middot; ") + "</sub>";
+
+            if (body.length > 65000) body = body.slice(0, 64950) + "\n\n_[truncated]_";
+            core.setOutput("review_url", await upsertSummary(body));
+            core.info("Reconcile stats: " + JSON.stringify(stats));
 
       # ---------------------------------------------------------------
-      # 8. Job summary.
+      # 9. Job summary.
       # ---------------------------------------------------------------
       - name: Write run summary
         if: always()
         shell: bash
         env:
+          COMMAND: ${{ steps.trigger.outputs.command }}
           REVIEW_URL: ${{ steps.post_review.outputs.review_url }}
           BEDROCK_OUTCOME: ${{ steps.bedrock.outcome }}
+          ADJUDICATE_OUTCOME: ${{ steps.adjudicate.outcome }}
+          ADJUDICATION_NOTE: ${{ steps.adjudicate.outputs.note }}
           PROCEED: ${{ steps.gate.outputs.proceed }}
           SKIP_REASON: ${{ steps.gate.outputs.reason }}
         run: |
           {
             echo "## Bedrock PR Review"
             echo
-            if [ "${PROCEED:-true}" != "true" ]; then echo "Skipped: ${SKIP_REASON:-not eligible}.";
-            elif [ "$BEDROCK_OUTCOME" = "success" ] && [ -n "${REVIEW_URL:-}" ]; then echo "Review posted: $REVIEW_URL";
-            else echo ":information_source: Review skipped this run (advisory, non-blocking). Check the Bedrock step logs."; fi
+            case "${COMMAND:-review}" in
+              ignore)
+                echo "No action: the comment did not contain the trigger phrase." ;;
+              dismiss)
+                echo "Dismissed every finding this reviewer posted." ;;
+              *)
+                if [ "${PROCEED:-true}" != "true" ]; then
+                  echo "Skipped: ${SKIP_REASON:-not eligible}."
+                elif [ "$BEDROCK_OUTCOME" = "success" ] && [ -n "${REVIEW_URL:-}" ]; then
+                  echo "Review posted: $REVIEW_URL"
+                  if [ "${ADJUDICATE_OUTCOME:-skipped}" = "failure" ]; then
+                    echo
+                    echo ":warning: Adjudication failed; every candidate finding was kept unjudged."
+                  elif [ -n "${ADJUDICATION_NOTE:-}" ]; then
+                    echo
+                    echo "Adjudication: ${ADJUDICATION_NOTE}"
+                  fi
+                else
+                  echo ":information_source: Review skipped this run (advisory, non-blocking). Check the Bedrock step logs."
+                fi ;;
+            esac
           } >> "$GITHUB_STEP_SUMMARY"
