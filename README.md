@@ -292,6 +292,13 @@ Keeping the `issue_comment` and `pull_request_review_comment` triggers enables:
 | `@bedrock-review` | Re-review the current HEAD, even if it was already reviewed or the PR is a draft. |
 | `@bedrock-review dismiss` | Delete every finding this reviewer posted. Resolved threads are left as the permanent record. |
 
+**Both commands require write access.** Anyone can comment on a PR, and these are
+privileged: dismiss deletes findings, and on-demand spends against your Bedrock role while
+deliberately bypassing the debounce and the already-reviewed gate. The reviewer checks the
+comment's `author_association` and acts only for `OWNER`, `MEMBER`, or `COLLABORATOR`.
+Anything else is ignored with a `::notice::` naming the association, so a denied request is
+visible in the run log rather than silent.
+
 ### Make it sharper per repo
 
 Drop a `.github/review-guide.md` with your project's actual blocker and architecture
@@ -322,7 +329,7 @@ it. Concrete rules that point at real defects work; style preferences do not.
 | `min_confidence` | No | `medium` | Drop findings below this self-reported confidence (`low`/`medium`/`high`). A finding with no confidence field counts as `medium`, so an omitted field never silently drops it. |
 | `inline_min_severity` | No | `suggestion` | Minimum severity that opens an inline thread. Below the floor goes under "Minor notes". |
 | `max_inline_comments` | No | `10` | Cap on inline threads per run; overflow is listed in the body. |
-| `max_files` | No | `50` | Skip PRs touching more files than this; `0` disables. A PR far over the cap blows the diff budget and yields shallow findings. |
+| `max_files` | No | `50` | Skip PRs touching more files than this; `0` disables. A PR far over the cap blows the diff budget and yields shallow findings. Counted from the PR's exact `changed_files`, so the cap holds above 100. |
 | `review_guide_path` | No | `.github/review-guide.md` | Project rules, fed to both passes. A missing file is not an error. |
 | `trigger_phrase` | No | `@bedrock-review` | On-demand review phrase. Must match the phrase in the caller's `if`. |
 | `pr_number` | No | auto | Resolved from the triggering event; pass it only for `workflow_dispatch`. |
@@ -332,6 +339,11 @@ it. Concrete rules that point at real defects work; style preferences do not.
 Dependabot PRs are skipped: they run without access to repo or org secrets, so the role
 assumption cannot succeed, and a no-op beats a red check.
 
+**The advisory check never goes red.** Every step from the OIDC role assumption through
+posting is fail-soft, so a misconfiguration degrades to "no review" instead of a red X on
+the PR. The run summary names what failed. An OIDC `AccessDenied` almost always means the
+repo is not yet in the reviewer role's trust policy.
+
 ### Outputs
 
 | Output | Description |
@@ -340,9 +352,15 @@ assumption cannot succeed, and a no-op beats a red check.
 
 ### Tests
 
-The reconcile logic (which comments to post, move, keep, or delete) is unit-tested.
-`tests/reconcile.test.mjs` extracts the workflow's `PURE LOGIC` region from the YAML at
-test time and runs it, so there is no second copy to drift out of sync:
+The logic that decides what gets posted is unit-tested. Each suite extracts the code under
+test out of the workflow YAML at test time, so the workflow file is the only copy and there
+is nothing to drift out of sync:
+
+| Suite | Covers |
+|---|---|
+| `tests/reconcile.test.mjs` | The `PURE LOGIC` region: comment identity, dismissal and variant matching, the confidence and severity floors, sticky threads, marker ownership, thread preservation. Plus workflow-shape guards (concurrency, fail-soft, exact file count). |
+| `tests/trigger.test.mjs` | The `Classify trigger` bash, including the author-association gate and that a hostile comment body cannot reach the shell. |
+| `tests/adjudication.test.mjs` | The verdict applier: keep, drop, rewrite, re-grade, and fail-open on unparseable output. |
 
 ```bash
 node --test tests/

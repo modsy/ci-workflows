@@ -33,7 +33,7 @@ const EXPORTS = [
   "VARIANT_SIMILARITY_THRESHOLD", "STICKY_LINE_WINDOW",
   "normalizeAnchor", "firstSentence", "stripMarkers", "extractFingerprint", "fingerprint",
   "claimTokens", "jaccard", "bestVariantMatch", "meetsFloor", "lineChanged", "anchorOccurrence",
-  "assertedFingerprints", "ANY_MARKER_RE", "FINGERPRINT_MARKER_RE",
+  "assertedFingerprints", "ANY_MARKER_RE", "FINGERPRINT_MARKER_RE", "parseLine",
 ];
 
 const module_ = await import(
@@ -49,7 +49,7 @@ const {
   VARIANT_LINE_WINDOW, LIVE_VARIANT_LINE_WINDOW, VARIANT_SIMILARITY_THRESHOLD, STICKY_LINE_WINDOW,
   normalizeAnchor, extractFingerprint, fingerprint,
   claimTokens, jaccard, bestVariantMatch, meetsFloor, lineChanged, anchorOccurrence,
-  assertedFingerprints, ANY_MARKER_RE,
+  assertedFingerprints, ANY_MARKER_RE, parseLine,
 } = module_;
 
 // --- the workflow file itself -------------------------------------------------
@@ -59,6 +59,68 @@ test("workflow file carries no control characters that break YAML", () => {
   // workflow file invalid YAML, which fails at dispatch rather than in review.
   const offending = source.match(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/);
   assert.equal(offending, null, `found control character ${JSON.stringify(offending && offending[0])}`);
+});
+
+test("comment events dedupe by PR, not by run id", () => {
+  // Keying comment runs on run_id lets two `@bedrock-review` comments run at
+  // once. Neither sees the other's posts, both open a thread per finding, and
+  // the loser is unreachable forever after, because the reconcile pass indexes
+  // one comment per fingerprint.
+  const block = source.slice(source.indexOf("concurrency:"), source.indexOf("permissions:"));
+  assert.ok(!block.includes("github.run_id"), "comment runs must not be isolated by run_id");
+  assert.ok(
+    block.includes("github.event.issue.number"),
+    "an issue_comment carries the PR number as github.event.issue.number"
+  );
+  assert.ok(
+    block.includes("github.event.pull_request.number"),
+    "a pull_request or review-comment event carries it as github.event.pull_request.number"
+  );
+  assert.ok(
+    block.includes("'push'") && block.includes("'command'"),
+    "push and comment runs must live in separate groups so a comment cannot cancel a review"
+  );
+});
+
+test("the file-count guard uses the exact count, not the capped one", () => {
+  // `gh pr view --json files` resolves through GraphQL `files(first: 100)`, so it
+  // saturates at 100. Any max_files above that would silently never fire: a
+  // 600-file PR reports 100 and sails through a cap of 150.
+  const block = source.slice(source.indexOf("file_count="), source.indexOf("too_large=\"false\""));
+  assert.ok(block.includes(".changed_files"), "count must come from the REST pulls resource");
+  assert.ok(
+    !/\.files\s*\|\s*length/.test(block),
+    "must not count entries from gh pr view --json files, which caps at 100"
+  );
+  const viewJson = source.slice(source.indexOf("gh pr view"), source.indexOf("> \"$pr_json\""));
+  assert.ok(!viewJson.includes(",files"), "drop the files field so nothing can regress onto it");
+});
+
+test("nothing before the model call can turn the advisory check red", () => {
+  // This reviewer is advisory. A misconfiguration must degrade to "no review",
+  // never to a red X on the consumer's PR. The likeliest failure is the OIDC
+  // role: until a repo is in the role's trust policy, assume-role returns
+  // AccessDenied, and one missing trust entry would red-X every PR in the repo.
+  const mustBeSoft = [
+    "Configure AWS credentials (OIDC)",
+    "Set up Python",
+    "Install SDKs",
+    "Write Bedrock caller",
+    "Run Bedrock review",
+    "Adjudicate findings",
+    "Post Bedrock review",
+  ];
+  for (const name of mustBeSoft) {
+    const at = source.indexOf(`- name: ${name}`);
+    assert.ok(at > 0, `step not found: ${name}`);
+    // Look only as far as the next step, so a later step's flag cannot satisfy this.
+    const next = source.indexOf("\n      - name: ", at + 1);
+    const block = source.slice(at, next < 0 ? source.length : next);
+    assert.ok(
+      block.includes("continue-on-error: true"),
+      `${name} must be fail-soft, or a failure there reddens the consumer's check`
+    );
+  }
 });
 
 test("tuning constants match the calibrated FinalWalk values", () => {
@@ -363,4 +425,28 @@ test("no findings at all leaves every thread a deletion candidate", () => {
   // A run that legitimately finds nothing must still be able to clean up, but
   // only via the sticky rule, which is tested separately.
   assert.equal(assertedFingerprints([], new Set(["aaa", "bbb"]), new Set()).size, 0);
+});
+
+// --- line coercion -----------------------------------------------------------
+
+test("parseLine accepts a real line number from either JSON type", () => {
+  // The prompt asks for a number but cannot enforce it. A string line silently
+  // failed the commentable-line Set lookup, demoting the finding to a summary
+  // bullet even when its line was in the diff.
+  assert.equal(parseLine(42), 42);
+  assert.equal(parseLine("42"), 42);
+  assert.equal(parseLine(" 42 "), 42);
+});
+
+test("parseLine rejects anything that is not a usable 1-based line", () => {
+  for (const bad of [0, -1, 1.5, "", "abc", null, undefined, NaN, {}, []]) {
+    assert.equal(parseLine(bad), 0, `parseLine(${JSON.stringify(bad)}) must be 0`);
+  }
+});
+
+test("parseLine makes the moved-or-not decision type-independent", () => {
+  // The move path deletes and re-posts, which notifies the author and resets the
+  // thread. A number-versus-string mismatch would classify an unmoved finding as
+  // a move on every single run.
+  assert.equal(parseLine("40") === parseLine(40), true);
 });

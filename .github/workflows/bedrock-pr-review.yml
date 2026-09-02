@@ -177,16 +177,23 @@ jobs:
       github.event.pull_request.user.login != 'dependabot[bot]'
 
     concurrency:
-      # Only PR code-change events dedupe each other, so a new push cancels a
-      # stale in-flight review. Comment events (including this reviewer's own
-      # inline comments, which fire pull_request_review_comment) get an isolated
-      # group via run_id and never cancel a running review.
+      # Two dimensions: the PR, and whether this run came from a code change or
+      # from a comment. A new push cancels a stale in-flight review, and a second
+      # on-demand request cancels the first instead of racing it. Comment runs
+      # never share a group with push runs, so this reviewer's own inline
+      # comments (which fire pull_request_review_comment) cannot cancel a review
+      # in flight.
+      #
+      # Comment events MUST dedupe by PR. Keying them on run_id instead lets two
+      # `@bedrock-review` comments run at once; neither sees the other's posts,
+      # both open a thread per finding, and the loser is unreachable forever
+      # after, because the reconcile pass indexes one comment per fingerprint.
       group: >-
         bedrock-pr-review-${{ github.repository }}-${{
-          github.event_name == 'pull_request'
-            && github.event.pull_request.number
-            || github.run_id
-        }}
+          github.event.pull_request.number
+            || github.event.issue.number
+            || inputs.pr_number
+        }}-${{ github.event_name == 'pull_request' && 'push' || 'command' }}
       cancel-in-progress: true
 
     permissions:
@@ -228,11 +235,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
           IS_PR_COMMENT: ${{ github.event.issue.pull_request && 'true' || 'false' }}
           TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
         run: |
           set -euo pipefail
-          command="review"
+          command="review"; denied_association=""
           case "$EVENT_NAME" in
             issue_comment|pull_request_review_comment)
               # An issue_comment fires for plain issues too; only PR comments count.
@@ -240,19 +248,38 @@ jobs:
                 command="ignore"
               elif [ -z "${TRIGGER_PHRASE:-}" ]; then
                 command="ignore"
-              elif printf '%s' "${COMMENT_BODY:-}" | grep -qF -- "${TRIGGER_PHRASE} dismiss"; then
-                command="dismiss"
-              elif printf '%s' "${COMMENT_BODY:-}" | grep -qF -- "${TRIGGER_PHRASE}"; then
-                command="on-demand"
-              else
+              elif ! printf '%s' "${COMMENT_BODY:-}" | grep -qF -- "${TRIGGER_PHRASE}"; then
                 command="ignore"
+              else
+                # Both commands are privileged: dismiss deletes findings, and
+                # on-demand spends against the caller's Bedrock role while
+                # deliberately bypassing the debounce and already-reviewed gates.
+                # Anyone can comment on a PR, so require write access. GitHub
+                # reports that as the comment's author_association.
+                case "${COMMENT_ASSOCIATION:-NONE}" in
+                  OWNER|MEMBER|COLLABORATOR)
+                    if printf '%s' "${COMMENT_BODY:-}" | grep -qF -- "${TRIGGER_PHRASE} dismiss"; then
+                      command="dismiss"
+                    else
+                      command="on-demand"
+                    fi
+                    ;;
+                  *)
+                    command="ignore"
+                    denied_association="${COMMENT_ASSOCIATION:-NONE}"
+                    ;;
+                esac
               fi
               ;;
           esac
           eligible="false"
           case "$command" in review|on-demand) eligible="true" ;; esac
-          echo "command=$command"   >> "$GITHUB_OUTPUT"
-          echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
+          echo "command=$command"     >> "$GITHUB_OUTPUT"
+          echo "eligible=$eligible"   >> "$GITHUB_OUTPUT"
+          echo "denied=$denied_association" >> "$GITHUB_OUTPUT"
+          if [ -n "$denied_association" ]; then
+            echo "::notice::Ignoring '${TRIGGER_PHRASE}' from a commenter without write access (author_association: ${denied_association})."
+          fi
           echo "Trigger classified as: $command"
 
       # ---------------------------------------------------------------
@@ -331,7 +358,7 @@ jobs:
           set -euo pipefail
           pr_json="$RUNNER_TEMP/pr.json"
           gh pr view "$PR_NUMBER" \
-            --json number,title,body,url,baseRefName,baseRefOid,headRefName,headRefOid,isDraft,author,labels,files \
+            --json number,title,body,url,baseRefName,baseRefOid,headRefName,headRefOid,isDraft,author,labels \
             > "$pr_json"
 
           base_ref="$(jq -r '.baseRefName' "$pr_json")"
@@ -339,7 +366,13 @@ jobs:
           head_sha="$(git rev-parse 'HEAD^2' 2>/dev/null || jq -r '.headRefOid' "$pr_json")"
           is_draft="$(jq -r '.isDraft' "$pr_json")"
           paused="$(jq -r '[.labels[].name] | index("codex:pause") | if . == null then "false" else "true" end' "$pr_json")"
-          file_count="$(jq -r '.files | length' "$pr_json")"
+          # Exact count from the REST resource. `gh pr view --json files` resolves
+          # through GraphQL `files(first: 100)`, so it saturates at 100 and would
+          # silently defeat any max_files above that. An empty result (API hiccup)
+          # is treated as 0, which fails the guard open rather than skipping a PR
+          # that might be small.
+          file_count="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.changed_files' 2>/dev/null || true)"
+          [[ "$file_count" =~ ^[0-9]+$ ]] || file_count=0
 
           # File-count guard. A PR far over the cap blows the diff budget and
           # yields shallow findings, so skip rather than review it badly.
@@ -520,21 +553,33 @@ jobs:
       # ---------------------------------------------------------------
       # 5. AWS auth via GitHub OIDC (no static keys).
       # ---------------------------------------------------------------
+      # Every setup step here is fail-soft. This reviewer is advisory, so a
+      # misconfiguration must degrade to "no review", never to a red check on the
+      # consumer's PR. The most likely failure by far is the OIDC role: until a
+      # repo is added to the role's trust policy the assume-role call returns
+      # AccessDenied, and without continue-on-error that single missing trust
+      # entry red-Xes every PR in the repo.
       - name: Configure AWS credentials (OIDC)
+        id: aws
         if: steps.gate.outputs.proceed == 'true'
+        continue-on-error: true
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
 
       - name: Set up Python
+        id: python
         if: steps.gate.outputs.proceed == 'true'
+        continue-on-error: true
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install SDKs
+        id: sdks
         if: steps.gate.outputs.proceed == 'true'
+        continue-on-error: true
         run: pip install --quiet boto3 openai aws-bedrock-token-generator
 
       # ---------------------------------------------------------------
@@ -543,7 +588,9 @@ jobs:
       #     implemented once.
       # ---------------------------------------------------------------
       - name: Write Bedrock caller
+        id: caller
         if: steps.gate.outputs.proceed == 'true'
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -594,11 +641,38 @@ jobs:
           python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$RUNNER_TEMP/bedrock_call.py"
 
       # ---------------------------------------------------------------
+      # 5c. Did setup survive? Reported so a failed run says "auth" or "deps"
+      #     rather than surfacing as a confusing model error.
+      # ---------------------------------------------------------------
+      - name: Check setup
+        id: setup
+        if: always() && steps.gate.outputs.proceed == 'true'
+        shell: bash
+        env:
+          AWS_OUTCOME: ${{ steps.aws.outcome }}
+          PYTHON_OUTCOME: ${{ steps.python.outcome }}
+          SDKS_OUTCOME: ${{ steps.sdks.outcome }}
+          CALLER_OUTCOME: ${{ steps.caller.outcome }}
+        run: |
+          set -euo pipefail
+          ok="true"; failed=""
+          [ "${AWS_OUTCOME}" = "success" ]    || { ok="false"; failed="${failed}AWS OIDC role assumption, "; }
+          [ "${PYTHON_OUTCOME}" = "success" ] || { ok="false"; failed="${failed}Python setup, "; }
+          [ "${SDKS_OUTCOME}" = "success" ]   || { ok="false"; failed="${failed}SDK install, "; }
+          [ "${CALLER_OUTCOME}" = "success" ] || { ok="false"; failed="${failed}Bedrock caller, "; }
+          failed="${failed%, }"
+          echo "ok=${ok}"         >> "$GITHUB_OUTPUT"
+          echo "failed=${failed}" >> "$GITHUB_OUTPUT"
+          if [ "${ok}" != "true" ]; then
+            echo "::warning::Setup failed (${failed}); skipping the review. Advisory check stays green."
+          fi
+
+      # ---------------------------------------------------------------
       # 6. Finding pass. Fail-soft: a model/auth error never fails the check.
       # ---------------------------------------------------------------
       - name: Run Bedrock review
         id: bedrock
-        if: steps.gate.outputs.proceed == 'true'
+        if: steps.gate.outputs.proceed == 'true' && steps.setup.outputs.ok == 'true'
         continue-on-error: true
         shell: bash
         env:
@@ -799,11 +873,17 @@ jobs:
           Respond with ONLY a JSON object between the markers, no prose outside them:
 
           BEGIN_ADJUDICATION_JSON
-          {"verdicts": [{"id": "c0", "keep": true, "reason": "...", "rewritten_body": ""}]}
+          {"verdicts": [{"id": "c0", "keep": true, "reason": "...", "rewritten_body": "", "confidence": "high"}]}
           END_ADJUDICATION_JSON
 
-          `rewritten_body` is optional; leave it empty to keep the candidate's own wording. A verdict
-          never changes a candidate's path or line."""
+          `rewritten_body` is optional; leave it empty to keep the candidate's own wording.
+          `confidence` is optional and is YOUR grade for the finding after verification: "high",
+          "medium" or "low". Set it whenever your verdict disagrees with the candidate's own
+          confidence, and in particular when you rewrote a hedged candidate into an assertion,
+          because you have just established the failure the candidate was only asking about.
+          Findings below the run's confidence floor are discarded before posting, so leaving a
+          rescued candidate at its original low grade throws away the work you just did.
+          A verdict never changes a candidate's path or line."""
           instructions = "\n".join(line.strip() for line in instructions.splitlines())
 
           parts = [instructions, ""]
@@ -875,6 +955,19 @@ jobs:
                   rewritten = str(verdict.get("rewritten_body") or "").strip()
                   if rewritten:
                       c["body"] = rewritten
+                  graded = str(verdict.get("confidence") or "").strip().lower()
+                  if graded in {"low", "medium", "high"}:
+                      c["confidence"] = graded
+                  elif rewritten:
+                      # The judge turned a hedge into an assertion but did not re-grade.
+                      # Keeping the worker's low grade would let the confidence floor
+                      # discard the finding the adjudication pass exists to rescue, so
+                      # floor it at medium: the rewrite IS the assertion.
+                      rank = {"low": 1, "medium": 2, "high": 3}
+                      if rank.get(str(c.get("confidence", "medium")).lower(), 2) < 2:
+                          c["confidence"] = "medium"
+                          print(f"::notice::Re-graded {c.get('path')}:{c.get('line')} to medium: "
+                                "the adjudicator rewrote it into an assertion")
               kept.append(c)
 
           review["comments"] = kept
@@ -898,6 +991,10 @@ jobs:
       - name: Post Bedrock review
         id: post_review
         if: always() && steps.gate.outputs.proceed == 'true' && steps.bedrock.outcome == 'success'
+        # Fail-soft for the same reason as the setup steps: a secondary rate limit
+        # on the comment APIs must not red-X the consumer's PR. The run summary
+        # below reports the failure loudly so it is not swallowed.
+        continue-on-error: true
         uses: actions/github-script@v7
         env:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
@@ -1075,6 +1172,16 @@ jobs:
               return spans.some(function (span) { return span[0] <= hi && span[1] >= lo; });
             }
 
+            // The model's `line` arrives from JSON and is only asked, not guaranteed,
+            // to be a number. A string "42" fails the commentable-line Set lookup
+            // (a Set of numbers) and fails the strict equality that decides whether a
+            // finding moved, so it is coerced once here rather than at each use.
+            // Returns 0 for anything that is not a usable 1-based line number.
+            function parseLine(value) {
+              const line = typeof value === "number" ? value : Number(String(value == null ? "" : value).trim());
+              return Number.isInteger(line) && line > 0 ? line : 0;
+            }
+
             // Which existing threads does this run still assert? A thread survives if
             // any finding that got past dismissal carries its fingerprint, whichever
             // presentation bucket that finding landed in (inline thread, minor note,
@@ -1178,11 +1285,19 @@ jobs:
 
             const candidates = [];
             for (const c of rawComments) {
-              if (!c.path || !c.line || !c.body) continue;
+              const line = parseLine(c.line);
+              if (!c.path || !line || !c.body) {
+                if (c.path && c.body && !line) {
+                  core.warning("Dropping a finding on " + c.path + " with an unusable line " +
+                    JSON.stringify(c.line));
+                }
+                continue;
+              }
               const lines = fileLines(c.path);
-              const lineAnchor = lines && lines[c.line - 1] !== undefined ? lines[c.line - 1] : "";
-              const occurrence = lines && lineAnchor ? anchorOccurrence(lines, c.line) : 0;
+              const lineAnchor = lines && lines[line - 1] !== undefined ? lines[line - 1] : "";
+              const occurrence = lines && lineAnchor ? anchorOccurrence(lines, line) : 0;
               candidates.push(Object.assign({}, c, {
+                line: line,
                 lineAnchor: lineAnchor,
                 occurrence: occurrence,
                 fp: fingerprint({
@@ -1385,7 +1500,7 @@ jobs:
               const existing = existingByFp.get(c.fp);
               if (existing) {
                 matchedFps.add(c.fp);
-                const existingLine = existing.line == null ? existing.original_line : existing.line;
+                const existingLine = parseLine(existing.line == null ? existing.original_line : existing.line);
                 if (existingLine === c.line) {
                   if ((existing.body || "").trim() !== body.trim()) {
                     try {
@@ -1429,7 +1544,7 @@ jobs:
             for (const [fp, existing] of existingByFp) {
               if (matchedFps.has(fp)) continue;
               if (humanRepliedIds.has(existing.id)) { stats.sticky++; continue; }
-              const line = existing.line == null ? existing.original_line : existing.line;
+              const line = parseLine(existing.line == null ? existing.original_line : existing.line);
               // No incremental data at all (first review, force-push, unreachable prior
               // SHA) means there is no way to tell changed from unchanged, so keep the
               // comment rather than guessing it was fixed.
@@ -1507,7 +1622,11 @@ jobs:
         shell: bash
         env:
           COMMAND: ${{ steps.trigger.outputs.command }}
+          DENIED: ${{ steps.trigger.outputs.denied }}
           REVIEW_URL: ${{ steps.post_review.outputs.review_url }}
+          POST_OUTCOME: ${{ steps.post_review.outcome }}
+          SETUP_OK: ${{ steps.setup.outputs.ok }}
+          SETUP_FAILED: ${{ steps.setup.outputs.failed }}
           BEDROCK_OUTCOME: ${{ steps.bedrock.outcome }}
           ADJUDICATE_OUTCOME: ${{ steps.adjudicate.outcome }}
           ADJUDICATION_NOTE: ${{ steps.adjudicate.outputs.note }}
@@ -1519,12 +1638,23 @@ jobs:
             echo
             case "${COMMAND:-review}" in
               ignore)
-                echo "No action: the comment did not contain the trigger phrase." ;;
+                if [ -n "${DENIED:-}" ]; then
+                  echo "No action: the commenter has no write access (author_association: ${DENIED})."
+                else
+                  echo "No action: the comment did not contain the trigger phrase."
+                fi ;;
               dismiss)
                 echo "Dismissed every finding this reviewer posted." ;;
               *)
                 if [ "${PROCEED:-true}" != "true" ]; then
                   echo "Skipped: ${SKIP_REASON:-not eligible}."
+                elif [ "${SETUP_OK:-true}" != "true" ]; then
+                  echo ":warning: Setup failed (${SETUP_FAILED:-unknown}); no review this run."
+                  echo
+                  echo "This is advisory and stays green. An OIDC \`AccessDenied\` almost always"
+                  echo "means this repo is not in the reviewer role's trust policy."
+                elif [ "${POST_OUTCOME:-}" = "failure" ]; then
+                  echo ":warning: The review ran but posting it failed. Check the \"Post Bedrock review\" step logs."
                 elif [ "$BEDROCK_OUTCOME" = "success" ] && [ -n "${REVIEW_URL:-}" ]; then
                   echo "Review posted: $REVIEW_URL"
                   if [ "${ADJUDICATE_OUTCOME:-skipped}" = "failure" ]; then
